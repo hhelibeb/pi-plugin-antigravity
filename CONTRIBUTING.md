@@ -1,6 +1,6 @@
 # Contributing to `pi-plugin-antigravity`
 
-Thanks for your interest in contributing! This project is intentionally lightweight and zero-dependency so it works out of the box across macOS, Linux, and Windows on Node.js 18.18+.
+Thanks for your interest in contributing! This project is intentionally lightweight and zero-dependency so it works out of the box across macOS, Linux, and Windows on supported Node.js LTS releases (22+).
 
 ## Design principles
 
@@ -10,7 +10,7 @@ Thanks for your interest in contributing! This project is intentionally lightwei
    - `review` and `adversarial-review` are always pinned to the read-only tool allowlist (`read,grep,find,ls`).
    - Unknown flags or missing flag values must exit with code `2` before spawning `pi`.
    - Unresolved job references must fail with exit code `1` and never fall back to another job.
-4. **Node 18.18+ compatibility**: Avoid APIs introduced in Node 20+ (such as `import.meta.dirname`). Use `fileURLToPath(import.meta.url)` instead.
+4. **Node 22+ LTS compatibility**: Target officially supported Node.js LTS releases (22, 24, 26) and avoid experimental or version-specific APIs that are unavailable in Node 22.
 
 ## Local development
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Aligned minimum Node.js engine requirement (`>=22.0.0`) and CI matrix (`22`, `24`, `26`) with currently supported Node.js LTS releases, and upgraded GitHub Actions (`actions/checkout@v7`, `actions/setup-node@v7`).
+
+### Fixed
+- Resolved Node 22 `node --test` discovery, macOS symlinked `cwd` matching (`/var` -> `/private/var`), and sub-millisecond `prune --days 0` timestamp race.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

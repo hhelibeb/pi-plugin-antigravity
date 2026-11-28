@@ -40,7 +40,7 @@ body:
       description: Paste OS, Node.js version, Pi version, and `setup` output.
       placeholder: |
         - OS: macOS / Linux / Windows
-        - Node.js: v20.x
+        - Node.js: v24.x
         - Pi CLI: 1.7.x
         - Antigravity: agy CLI / 2.0 App / IDE
     validations:

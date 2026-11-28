@@ -4,7 +4,7 @@
   <p>Delegate coding, code review, and root-cause investigation from <strong>Google Antigravity</strong> to your local <strong>Pi coding agent</strong> CLI with zero external dependencies and least-privilege tool allowlists.</p>
   <p>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml"><img src="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/node-%3E%3D18.18.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 18.18.0" />
+    <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 22.0.0" />
     <img src="https://img.shields.io/badge/dependencies-0-blue" alt="Zero Dependencies" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
   </p>
@@ -40,7 +40,7 @@ flowchart LR
 
 - **Pi coding agent** `1.7.0` or newer (requires `--mode json`)
 - **Configured provider credentials**: run `pi` once and sign in with `/login`, or run `pi auth login <provider>`
-- **Node.js** `18.18.0` or newer
+- **Node.js** `22.0.0` or newer (active/maintenance LTS: 22, 24, 26)
 - **Google Antigravity**: `agy` CLI, Antigravity 2.0 app, or Antigravity IDE
 - **Git**: required for `review` and `adversarial-review`
 

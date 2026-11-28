@@ -4,7 +4,7 @@
   <p>在 <strong>Google Antigravity</strong> 中调用本地 <strong>Pi coding agent</strong> CLI 执行代码审查、根因排查与编码委派。零外部依赖，默认最小权限工具白名单。</p>
   <p>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml"><img src="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/node-%3E%3D18.18.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 18.18.0" />
+    <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 22.0.0" />
     <img src="https://img.shields.io/badge/dependencies-0-blue" alt="零依赖" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT 许可证" /></a>
   </p>
@@ -40,7 +40,7 @@ flowchart LR
 
 - **Pi coding agent** `1.7.0` 及以上版本（需要 `--mode json`）
 - **已完成模型认证**：运行一次 `pi` 并执行 `/login`，或运行 `pi auth login <provider>`
-- **Node.js** `18.18.0` 及以上版本
+- **Node.js** `22.0.0` 及以上版本（官方维护期 LTS：22、24、26）
 - **Google Antigravity**：`agy` CLI、Antigravity 2.0 应用或 Antigravity IDE
 - **Git**：使用 `review` 和 `adversarial-review` 时必需
 
