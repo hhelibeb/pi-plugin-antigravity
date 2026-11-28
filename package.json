@@ -43,8 +43,8 @@
     "node": ">=18.18.0"
   },
   "scripts": {
-    "test": "node --test test/",
-    "test:coverage": "node --test --experimental-test-coverage test/",
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage",
     "check": "node scripts/validate-plugin.mjs",
     "validate": "agy plugin validate --strict .",
     "validate:loose": "agy plugin validate .",

@@ -70,7 +70,7 @@ export function prunePromptFiles(days = 14) {
   for (const name of fs.readdirSync(dir)) {
     const file = path.join(dir, name);
     try {
-      if (fs.statSync(file).mtimeMs > cutoff) continue;
+      if (days > 0 && fs.statSync(file).mtimeMs > cutoff) continue;
       fs.rmSync(file, { force: true });
       removed += 1;
     } catch {

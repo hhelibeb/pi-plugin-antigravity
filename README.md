@@ -201,7 +201,7 @@ test/                            Unit and end-to-end CLI tests (node:test with a
 
 ```bash
 npm run check                  # Offline manifest, skill/agent frontmatter, and JS syntax check
-npm test                       # Run unit and CLI end-to-end tests (node --test test/)
+npm test                       # Run unit and CLI end-to-end tests (node --test)
 agy plugin validate --strict . # Official Antigravity plugin validator
 node scripts/pi-runner.mjs setup
 ```

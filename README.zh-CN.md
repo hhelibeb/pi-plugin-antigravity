@@ -201,7 +201,7 @@ test/                            基于 node:test 的单元测试与桩 CLI 端�
 
 ```bash
 npm run check                  # 离线校验插件清单、Skill/Agent 元数据及 JS 语法
-npm test                       # 运行单元测试与端到端测试（node --test test/）
+npm test                       # 运行单元测试与端到端测试（node --test）
 agy plugin validate --strict . # 使用 Antigravity 官方校验器检查插件
 node scripts/pi-runner.mjs setup
 ```

@@ -162,7 +162,12 @@ export function updateMeta(id, patch) {
 
 function normalizeCwd(dir) {
   if (!dir) return "";
-  const resolved = path.resolve(dir);
+  let resolved = path.resolve(dir);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    /* path may not exist on disk (e.g. deleted directory or synthetic test path) */
+  }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -333,7 +338,7 @@ export function pruneJobs(days = 14) {
     if (!meta) continue;
     reconcile(meta);
     if (meta.status === "running" || meta.status === "starting") continue;
-    if (Date.parse(meta.createdAt) > cutoff) continue;
+    if (days > 0 && Date.parse(meta.createdAt) > cutoff) continue;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     removed += 1;
   }
