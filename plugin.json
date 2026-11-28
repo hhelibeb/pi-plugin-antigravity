@@ -11,8 +11,11 @@
     "Ask Pi to investigate this issue"
   ],
   "author": {
-    "name": "hhelibeb"
+    "name": "hhelibeb",
+    "url": "https://github.com/hhelibeb"
   },
+  "homepage": "https://github.com/hhelibeb/pi-plugin-antigravity#readme",
+  "repository": "https://github.com/hhelibeb/pi-plugin-antigravity",
   "license": "MIT",
   "keywords": [
     "pi",
