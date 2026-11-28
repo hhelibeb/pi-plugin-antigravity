@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { parseArgv } from "../scripts/pi-runner.mjs";
+import {
+  TOOL_PRESETS,
+  applyEvent,
+  buildPiArgs,
+  createRunState,
+  parseEvent,
+  quoteCmdArg,
+  resolveNpmShimCli,
+  summarizeToolCall,
+  toolArgs,
+} from "../scripts/lib/proc.mjs";
+
+test("parseArgv splits command, value flags, boolean flags and positionals", () => {
+  const { command, flags, rest, unknown, missingValue } = parseArgv([
+    "task",
+    "--write",
+    "--model",
+    "anthropic/claude-sonnet",
+    "fix",
+    "the",
+    "test",
+  ]);
+  assert.equal(command, "task");
+  assert.equal(flags.write, true);
+  assert.equal(flags.model, "anthropic/claude-sonnet");
+  assert.deepEqual(rest, ["fix", "the", "test"]);
+  assert.deepEqual(unknown, []);
+  assert.deepEqual(missingValue, []);
+});
+
+test("parseArgv supports --flag=value, -h/--help, and -v/--version", () => {
+  const inline = parseArgv(["task", "--model=openai/gpt-5", "--timeout=60", "go"]);
+  assert.equal(inline.flags.model, "openai/gpt-5");
+  assert.equal(inline.flags.timeout, "60");
+  assert.deepEqual(inline.rest, ["go"]);
+  assert.deepEqual(inline.unknown, []);
+  assert.deepEqual(inline.missingValue, []);
+
+  const help = parseArgv(["--help"]);
+  assert.equal(help.flags.help, true);
+  assert.deepEqual(help.unknown, []);
+
+  const ver = parseArgv(["-v"]);
+  assert.equal(ver.flags.version, true);
+  assert.deepEqual(ver.unknown, []);
+});
+
+test("parseArgv reports missing values for value flags", () => {
+  const atEnd = parseArgv(["task", "hello", "--model"]);
+  assert.deepEqual(atEnd.missingValue, ["--model"]);
+
+  const beforeFlag = parseArgv(["task", "--model", "--write", "hello"]);
+  assert.deepEqual(beforeFlag.missingValue, ["--model"]);
+  assert.equal(beforeFlag.flags.write, true);
+
+  const beforeUnknownFlag = parseArgv(["task", "hello", "--model", "--writ"]);
+  assert.deepEqual(beforeUnknownFlag.missingValue, ["--model"]);
+  assert.deepEqual(beforeUnknownFlag.unknown, ["--writ"]);
+  assert.equal(beforeUnknownFlag.flags.model, undefined);
+
+  const beforeShortFlag = parseArgv(["task", "hello", "--model", "-w"]);
+  assert.deepEqual(beforeShortFlag.missingValue, ["--model"]);
+  assert.deepEqual(beforeShortFlag.unknown, ["-w"]);
+
+  const emptyInline = parseArgv(["task", "--model=", "hello"]);
+  assert.deepEqual(emptyInline.missingValue, ["--model"]);
+});
+
+test("parseArgv treats -- as the end of flags", () => {
+  const { flags, rest } = parseArgv(["task", "--write", "--", "--not-a-flag", "text"]);
+  assert.equal(flags.write, true);
+  assert.deepEqual(rest, ["--not-a-flag", "text"]);
+});
+
+test("parseArgv reports unknown flags instead of forwarding them", () => {
+  const { flags, rest, unknown } = parseArgv(["review", "--writ"]);
+  assert.deepEqual(unknown, ["--writ"]);
+  assert.deepEqual(rest, []);
+  assert.equal(flags.writ, undefined);
+});
+
+test("parseArgv keeps unknown-looking positionals after --", () => {
+  const { unknown, rest } = parseArgv(["task", "--", "--definitely-text"]);
+  assert.deepEqual(unknown, []);
+  assert.deepEqual(rest, ["--definitely-text"]);
+});
+
+test("resolveNpmShimCli extracts JS entry point from npm .cmd shim or package.json", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-plugin-shim-"));
+  try {
+    const cliDir = path.join(dir, "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+    fs.mkdirSync(cliDir, { recursive: true });
+    const cliPath = path.join(cliDir, "cli.js");
+    fs.writeFileSync(cliPath, "// stub cli\n");
+    fs.writeFileSync(
+      path.join(dir, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"),
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "dist/cli.js" } }),
+    );
+
+    const shimFromContent = path.join(dir, "pi.cmd");
+    fs.writeFileSync(
+      shimFromContent,
+      '@ECHO off\r\n"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js" %*\r\n',
+    );
+    assert.equal(resolveNpmShimCli(shimFromContent), cliPath);
+
+    const shimFallback = path.join(dir, "pi-fallback.cmd");
+    fs.writeFileSync(shimFallback, "@ECHO off\r\necho custom\r\n");
+    assert.equal(resolveNpmShimCli(shimFallback), cliPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("quoteCmdArg escapes cmd.exe metacharacters to prevent command injection", () => {
+  const quoted = quoteCmdArg("refactor this & echo INJECTED | dir %PATH%");
+  assert.ok(!/(?<!\^)&/.test(quoted), "unescaped & must not remain");
+  assert.ok(!/(?<!\^)\|/.test(quoted), "unescaped | must not remain");
+  assert.ok(!/(?<!\^)%/.test(quoted), "unescaped % must not remain");
+});
+
+test("toolArgs maps presets to an allowlist", () => {
+  assert.deepEqual(toolArgs({ preset: "readonly" }), ["--tools", "read,grep,find,ls"]);
+  assert.deepEqual(toolArgs({ preset: "edit" }), ["--tools", "read,grep,find,ls,edit,write"]);
+  assert.ok(toolArgs({ preset: "shell" })[1].includes("bash"));
+  assert.deepEqual(toolArgs({ tools: ["read", "ls"] }), ["--tools", "read,ls"]);
+  assert.deepEqual(toolArgs({ preset: "edit", tools: ["read"] }), ["--tools", "read"]);
+});
+
+test("TOOL_PRESETS never grants shell access to the readonly or edit preset", () => {
+  assert.ok(!TOOL_PRESETS.readonly.includes("bash"));
+  assert.ok(!TOOL_PRESETS.edit.includes("bash"));
+  assert.ok(!TOOL_PRESETS.edit.includes("powershell"));
+});
+
+test("buildPiArgs puts the prompt last behind -- and uses json mode", () => {
+  const args = buildPiArgs({ prompt: "-- suspicious prompt", preset: "readonly" });
+  assert.equal(args[0], "--mode");
+  assert.equal(args[1], "json");
+  assert.equal(args[2], "-p");
+  assert.equal(args.at(-1), "-- suspicious prompt");
+  assert.equal(args.at(-2), "--");
+});
+
+test("buildPiArgs maps trust, lean and session options", () => {
+  const args = buildPiArgs({
+    prompt: "x",
+    sessionId: "abc",
+    lean: true,
+    projectTrust: false,
+    model: "m",
+    thinking: "high",
+    preset: "edit",
+  });
+  assert.ok(args.includes("--session-id"));
+  assert.ok(args.includes("--no-extensions"));
+  assert.ok(args.includes("--no-approve"));
+  assert.ok(!args.includes("--approve"));
+  assert.ok(args.includes("--model"));
+  assert.ok(args.includes("--thinking"));
+});
+
+test("parseEvent ignores non-JSON and untyped lines", () => {
+  assert.equal(parseEvent("plain text"), null);
+  assert.equal(parseEvent('{"no":"type"}'), null);
+  assert.deepEqual(parseEvent('{"type":"session","id":"s1"}'), { type: "session", id: "s1" });
+});
+
+test("applyEvent accumulates text, tools, usage and session id", () => {
+  const state = createRunState();
+
+  assert.equal(applyEvent(state, { type: "session", id: "sess-1" }), null);
+  assert.equal(state.sessionId, "sess-1");
+
+  const progress = applyEvent(state, {
+    type: "tool_execution_start",
+    toolName: "grep",
+    args: { pattern: "TODO" },
+  });
+  assert.equal(progress, "\u2192 grep(TODO)");
+  assert.equal(state.toolCalls, 1);
+  assert.equal(state.lastTool, "grep(TODO)");
+
+  applyEvent(state, {
+    type: "turn_end",
+    message: {
+      role: "toolResult",
+      content: [{ type: "text", text: "ignored" }],
+    },
+  });
+  assert.equal(state.text, "");
+
+  applyEvent(state, {
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "hidden" },
+        { type: "text", text: "first answer" },
+      ],
+      usage: { input: 10, output: 5, cacheRead: 2, totalTokens: 17, cost: { total: 0.5 } },
+    },
+  });
+  applyEvent(state, {
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "final answer" }],
+      usage: { input: 1, output: 1, totalTokens: 2, cost: 0 },
+    },
+  });
+
+  assert.equal(state.text, "final answer");
+  assert.deepEqual(state.usage, {
+    input: 11,
+    output: 6,
+    cacheRead: 2,
+    cacheWrite: 0,
+    reasoning: 0,
+    totalTokens: 19,
+    cost: 0.5,
+  });
+});
+
+test("applyEvent falls back to agent_end messages", () => {
+  const state = createRunState();
+  applyEvent(state, {
+    type: "agent_end",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "q" }] },
+      { role: "assistant", content: [{ type: "text", text: "from agent_end" }] },
+    ],
+  });
+  assert.equal(state.text, "from agent_end");
+});
+
+test("summarizeToolCall prefers readable argument keys and clips long values", () => {
+  assert.equal(summarizeToolCall("read", { path: "a/b.ts" }), "read(a/b.ts)");
+  assert.equal(summarizeToolCall("bash", { command: "npm test" }), "bash(npm test)");
+  assert.ok(summarizeToolCall("write", { path: "x".repeat(200) }).length < 100);
+  assert.equal(summarizeToolCall("ls", undefined), "ls");
+});
+
+test("parseArgv rejects unknown short flags instead of swallowing them into prompt text", () => {
+  const { unknown, rest } = parseArgv(["task", "fix bug", "-w", "-x"]);
+  assert.deepEqual(unknown, ["-w", "-x"]);
+  assert.deepEqual(rest, ["fix bug"]);
+
+  // Negative numbers and bare '-' remain positional values.
+  const numeric = parseArgv(["task", "offset", "-1", "-"]);
+  assert.deepEqual(numeric.unknown, []);
+  assert.deepEqual(numeric.rest, ["offset", "-1", "-"]);
+});
+
+test("quoteCmdArg flattens newlines so cmd.exe fallback cannot split commands", () => {
+  const quoted = quoteCmdArg("line1\nwhoami\r\necho pwned");
+  assert.ok(!quoted.includes("\n"), "newline must not remain");
+  assert.ok(!quoted.includes("\r"), "carriage return must not remain");
+});

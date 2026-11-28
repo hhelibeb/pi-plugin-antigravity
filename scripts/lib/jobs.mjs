@@ -1,0 +1,341 @@
+// On-disk background job store.
+//
+// Every job is a directory:
+//   <root>/<job-id>/meta.json    metadata and live status
+//   <root>/<job-id>/argv.json    exact pi argv (kept out of meta.json)
+//   <root>/<job-id>/pi.log       raw NDJSON event stream from `pi --mode json`
+//   <root>/<job-id>/output.txt   final assistant text
+//
+// The store lives outside the workspace so `status` / `result` / `cancel` work
+// across processes, terminal restarts, and Antigravity sessions.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pidAlive } from "./proc.mjs";
+
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+/** Grace window before a non-terminal job with no pid is reconciled as failed. */
+export const STALE_NO_PID_MS = 60 * 1000;
+
+/**
+ * Validate that a job id is a safe single path segment (prevents path traversal).
+ * @param {string} id
+ * @returns {boolean}
+ */
+export function isSafeJobId(id) {
+  return (
+    typeof id === "string" &&
+    id.length > 0 &&
+    id !== "." &&
+    id !== ".." &&
+    SAFE_JOB_ID_RE.test(id)
+  );
+}
+
+/** Directory holding every job, one subdirectory per job id. */
+export function jobsRoot() {
+  const override = (process.env.PI_SUBAGENT_JOBS || "").trim();
+  if (override) return override;
+  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  return path.join(agentDir, "antigravity-plugin", "jobs");
+}
+
+/** Files belonging to one job. */
+export function paths(id) {
+  if (!isSafeJobId(id)) {
+    throw new Error(`invalid job id: ${String(id)}`);
+  }
+  const dir = path.join(jobsRoot(), id);
+  return {
+    dir,
+    meta: path.join(dir, "meta.json"),
+    log: path.join(dir, "pi.log"),
+    output: path.join(dir, "output.txt"),
+    argv: path.join(dir, "argv.json"),
+  };
+}
+
+/**
+ * Store the pi argv beside the job instead of inside meta.json.
+ *
+ * A review argv carries the whole prompt (diff included), so keeping it in
+ * meta made `status --json` dump hundreds of kilobytes into the caller.
+ * @param {string} id
+ * @param {string[]} args
+ */
+export function writeArgv(id, args) {
+  const target = paths(id);
+  fs.mkdirSync(target.dir, { recursive: true });
+  fs.writeFileSync(target.argv, JSON.stringify(args));
+  return args;
+}
+
+/** Read a job's pi argv, or null. */
+export function readArgv(id) {
+  if (!isSafeJobId(id)) return null;
+  try {
+    const value = JSON.parse(fs.readFileSync(paths(id).argv, "utf8"));
+    return Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Meta as shown to callers: bulky internal fields removed.
+ * @param {object | null} meta
+ */
+export function publicMeta(meta) {
+  if (!meta) return meta;
+  const { args, ...rest } = meta;
+  return rest;
+}
+
+/**
+ * Create a job id such as `task-2026-11-28T00-10-38-abc123`.
+ * @param {string} kind
+ */
+export function newJobId(kind) {
+  const safeKind = String(kind || "job").replace(/[^A-Za-z0-9._-]+/g, "-");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const rand = crypto.randomBytes(3).toString("hex");
+  return `${safeKind}-${stamp}-${rand}`;
+}
+
+/**
+ * Write a fresh job record and return it.
+ * @param {object} meta must include id and kind
+ */
+export function createJob(meta) {
+  const target = paths(meta.id);
+  fs.mkdirSync(target.dir, { recursive: true });
+  const now = new Date().toISOString();
+  const record = { status: "starting", phase: "queued", createdAt: now, updatedAt: now, pid: null, exitCode: null, ...meta };
+  writeMeta(record);
+  return record;
+}
+
+/** Read a job record, or null. */
+export function readMeta(id) {
+  if (!isSafeJobId(id)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(paths(id).meta, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Atomically overwrite a job record, bumping updatedAt.
+ * Uses a sibling temp file + rename so concurrent readers never observe
+ * half-written JSON.
+ */
+export function writeMeta(meta) {
+  meta.updatedAt = new Date().toISOString();
+  const target = paths(meta.id);
+  fs.mkdirSync(target.dir, { recursive: true });
+  const tmp = path.join(target.dir, `meta.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
+    fs.renameSync(tmp, target.meta);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* best effort cleanup */
+    }
+    throw error;
+  }
+  return meta;
+}
+
+/** Patch a job record in place; returns null when the job is gone. */
+export function updateMeta(id, patch) {
+  const meta = readMeta(id);
+  if (!meta) return null;
+  Object.assign(meta, patch);
+  return writeMeta(meta);
+}
+
+function normalizeCwd(dir) {
+  if (!dir) return "";
+  const resolved = path.resolve(dir);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * List jobs newest first, filtered to one working directory unless `all`.
+ * @param {{ cwd?: string, all?: boolean, kind?: string }} [o]
+ */
+export function listJobs(o = {}) {
+  const root = jobsRoot();
+  if (!fs.existsSync(root)) return [];
+
+  const wantCwd = o.cwd ? normalizeCwd(o.cwd) : "";
+  const jobs = [];
+  for (const name of fs.readdirSync(root)) {
+    if (!isSafeJobId(name)) continue;
+    if (!fs.existsSync(path.join(root, name, "meta.json"))) continue;
+    const meta = readMeta(name);
+    if (!meta) continue;
+    reconcile(meta);
+    if (o.kind && meta.kind !== o.kind) continue;
+    if (o.all || normalizeCwd(meta.cwd) === wantCwd) jobs.push(meta);
+  }
+
+  jobs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return jobs;
+}
+
+/**
+ * Newest job matching a filter, used by `--resume-last` and bare `status`.
+ * @param {{ cwd?: string, status?: string[] }} [o]
+ */
+export function newestJob(o = {}) {
+  return (
+    listJobs({ cwd: o.cwd, all: o.cwd === undefined }).find(
+      (job) => !o.status || o.status.includes(job.status),
+    ) || null
+  );
+}
+
+/**
+ * Mark jobs whose process died (or that stayed stuck without a pid past the
+ * grace window) as failed.
+ */
+export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
+  if (meta.status !== "running" && meta.status !== "starting") return meta;
+
+  if (meta.pid) {
+    if (!pidAlive(meta.pid)) {
+      meta.status = "failed";
+      meta.phase = "process exited without reporting completion";
+      meta.finishedAt = meta.finishedAt || new Date().toISOString();
+      writeMeta(meta);
+    }
+    return meta;
+  }
+
+  const stamp = Date.parse(meta.updatedAt || meta.createdAt);
+  if (!Number.isFinite(stamp) || Date.now() - stamp > staleNoPidMs) {
+    meta.status = "failed";
+    meta.phase = "failed before process started";
+    meta.finishedAt = meta.finishedAt || new Date().toISOString();
+    writeMeta(meta);
+  }
+  return meta;
+}
+
+/**
+ * Tail the last `lines` lines of a job log.
+ * @param {string} id
+ * @param {number} [lines]
+ */
+export function tailLog(id, lines = 20) {
+  if (!isSafeJobId(id)) return "";
+  try {
+    const content = fs.readFileSync(paths(id).log, "utf8");
+    const count = Number.isFinite(lines) && lines > 0 ? Math.floor(lines) : 20;
+    return content.trimEnd().split("\n").slice(-count).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+/** Read the final output of a job, or empty string. */
+export function readOutput(id) {
+  if (!isSafeJobId(id)) return "";
+  try {
+    return fs.readFileSync(paths(id).output, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Live counters for a running job, derived from parsed NDJSON events so literal
+ * strings inside reviewed diffs or assistant text never inflate toolCalls.
+ * @param {string} id
+ * @returns {{ toolCalls: number, lastTool: string | null }}
+ */
+export function liveStats(id) {
+  if (!isSafeJobId(id)) return { toolCalls: 0, lastTool: null };
+  let content = "";
+  try {
+    content = fs.readFileSync(paths(id).log, "utf8");
+  } catch {
+    return { toolCalls: 0, lastTool: null };
+  }
+
+  let toolCalls = 0;
+  let lastTool = null;
+  for (const line of content.split("\n")) {
+    if (!line.includes("tool_execution_start")) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event?.type === "tool_execution_start") {
+        toolCalls += 1;
+        if (typeof event.toolName === "string" && event.toolName) {
+          lastTool = event.toolName;
+        }
+      }
+    } catch {
+      // Ignore partially flushed trailing lines.
+    }
+  }
+  return { toolCalls, lastTool };
+}
+
+/**
+ * Resolve a user-supplied job reference: a full id, a unique prefix, or a
+ * unique suffix (the part `status` shows after the ellipsis).
+ * @param {string} reference
+ * @returns {string | null} the full job id
+ */
+export function resolveJobId(reference) {
+  const value = String(reference || "").trim();
+  if (!value || !isSafeJobId(value)) return null;
+  if (readMeta(value)) return value;
+
+  const root = jobsRoot();
+  if (!fs.existsSync(root)) return null;
+  const lowercase = value.toLowerCase();
+  const matches = fs
+    .readdirSync(root)
+    .filter((name) => isSafeJobId(name) && fs.existsSync(path.join(root, name, "meta.json")))
+    .filter((name) => {
+      const lowered = name.toLowerCase();
+      return lowered.startsWith(lowercase) || lowered.endsWith(lowercase) || lowered.includes(lowercase);
+    });
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** States in which a job will never produce more output. */
+export const TERMINAL_STATES = ["finished", "failed", "cancelled", "timed_out"];
+
+/**
+ * Delete finished jobs older than `days`.
+ * @param {number} days
+ * @returns {number} number of removed job directories
+ */
+export function pruneJobs(days = 14) {
+  const root = jobsRoot();
+  if (!fs.existsSync(root)) return 0;
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  let removed = 0;
+  for (const name of fs.readdirSync(root)) {
+    if (!isSafeJobId(name)) continue;
+    const meta = readMeta(name);
+    if (!meta) continue;
+    reconcile(meta);
+    if (meta.status === "running" || meta.status === "starting") continue;
+    if (Date.parse(meta.createdAt) > cutoff) continue;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
+}

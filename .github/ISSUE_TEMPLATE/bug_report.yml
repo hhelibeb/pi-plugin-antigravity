@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in pi-plugin-antigravity
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please include the output of `node scripts/pi-runner.mjs setup` if relevant (redact any private paths or tokens).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact command(s) or Antigravity prompt that triggered the issue.
+      placeholder: |
+        1. Run `node scripts/pi-runner.mjs review --base main`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Environment & setup output
+      description: Paste OS, Node.js version, Pi version, and `setup` output.
+      placeholder: |
+        - OS: macOS / Linux / Windows
+        - Node.js: v20.x
+        - Pi CLI: 1.7.x
+        - Antigravity: agy CLI / 2.0 App / IDE
+    validations:
+      required: true

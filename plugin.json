@@ -1,0 +1,24 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pi",
+  "displayName": "Pi Coding Agent",
+  "version": "0.1.0",
+  "description": "Delegate coding, review, and research tasks from Antigravity to your local Pi coding agent through a bundled runner with background jobs and least-privilege tool allowlists.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Is Pi set up and ready?",
+    "Review my uncommitted changes with Pi",
+    "Ask Pi to investigate this issue"
+  ],
+  "author": {
+    "name": "hhelibeb"
+  },
+  "license": "MIT",
+  "keywords": [
+    "pi",
+    "subagent",
+    "delegation",
+    "code-review",
+    "coding-agent"
+  ]
+}
