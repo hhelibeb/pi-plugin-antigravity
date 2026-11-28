@@ -24,6 +24,7 @@
     "url": "https://github.com/hhelibeb/pi-plugin-antigravity/issues"
   },
   "bin": {
+    "pi-plugin-antigravity": "scripts/install-plugin.mjs",
     "pi-runner": "scripts/pi-runner.mjs"
   },
   "files": [
@@ -35,6 +36,7 @@
     "assets/",
     "agents/",
     "skills/",
+    "scripts/install-plugin.mjs",
     "scripts/pi-runner.mjs",
     "scripts/validate-plugin.mjs",
     "scripts/lib/"

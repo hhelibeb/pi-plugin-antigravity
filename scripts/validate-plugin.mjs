@@ -72,10 +72,26 @@ if (pkg && plugin) {
   if (!Array.isArray(plugin.keywords) || plugin.keywords.length === 0) {
     fail("plugin.json should include keywords");
   }
+  if (Array.isArray(pkg.files)) {
+    for (const entry of pkg.files) {
+      const normalized = entry.replace(/\/+$/, "");
+      if (!fs.existsSync(path.join(ROOT, normalized))) {
+        fail(`package.json files entry does not exist: ${entry}`);
+      }
+    }
+  }
   if (pkg.bin && typeof pkg.bin === "object") {
+    const fileEntries = Array.isArray(pkg.files) ? pkg.files.map((e) => e.replace(/\/+$/, "")) : null;
     for (const [name, rel] of Object.entries(pkg.bin)) {
-      if (!fs.existsSync(path.join(ROOT, rel))) {
+      const normalizedRel = rel.replace(/^\.\//, "");
+      if (!fs.existsSync(path.join(ROOT, normalizedRel))) {
         fail(`package.json bin.${name} target does not exist: ${rel}`);
+      }
+      if (
+        fileEntries &&
+        !fileEntries.some((entry) => normalizedRel === entry || normalizedRel.startsWith(`${entry}/`))
+      ) {
+        fail(`package.json bin.${name} target is not included in package.json files: ${rel}`);
       }
     }
   }

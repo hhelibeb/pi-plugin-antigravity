@@ -46,7 +46,47 @@ flowchart LR
 
 ## 安装
 
-### 方式一：使用 `agy` CLI 插件管理器（推荐）
+本项目直接通过 **GitHub** 分发，无需 npmjs 账号，也无需配置 GitHub Packages Token。
+
+### 方式一：通过 `npx` 一键安装（推荐）
+
+```bash
+# 安装默认分支最新版本
+npx github:hhelibeb/pi-plugin-antigravity
+
+# 指定版本 Tag 或 SemVer 范围
+npx github:hhelibeb/pi-plugin-antigravity#v0.1.0
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.1.0"
+```
+
+安装脚本在检测到 `agy` CLI 时会自动调用 `agy plugin install`，未检测到时则自动回退到将干净的插件文件复制到 `~/.gemini/config/plugins/pi`。
+
+常用选项：
+
+```bash
+# 仅安装到当前工作区（.agents/plugins/pi）
+npx github:hhelibeb/pi-plugin-antigravity --workspace
+
+# 跳过 `agy` CLI，直接复制到全局插件目录 ~/.gemini/config/plugins/pi
+npx github:hhelibeb/pi-plugin-antigravity --copy
+
+# 卸载插件（附加 --workspace 可卸载当前工作区内的副本）
+npx github:hhelibeb/pi-plugin-antigravity uninstall
+```
+
+也可以通过 `npm` 全局安装，或直接从 GitHub Releases 的 `.tgz` 压缩包安装（后者无需本机安装 Git）：
+
+```bash
+# 通过 GitHub 短路径全局安装（同时提供 `pi-plugin-antigravity` 与 `pi-runner` 命令）
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.1.0
+pi-plugin-antigravity
+
+# 或直接安装 GitHub Release 发布的 .tgz 包（无需 Git）
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.1.0/pi-plugin-antigravity-0.1.0.tgz
+pi-plugin-antigravity
+```
+
+### 方式二：克隆仓库后使用 `agy` CLI 安装
 
 ```bash
 git clone https://github.com/hhelibeb/pi-plugin-antigravity.git
@@ -56,20 +96,18 @@ agy plugin list
 
 执行 `agy plugin list` 应显示 `pi` 插件及其 6 个技能和 1 个子代理（`pi-rescue`）。后续更新执行 `git pull` 后重新运行 `agy plugin install ./pi-plugin-antigravity`；卸载执行 `agy plugin uninstall pi`。
 
-### 方式二：全局插件目录
+### 方式三：手动复制（全局或单个工作区）
 
 ```bash
+# 全局 Antigravity 插件目录
 cp -r pi-plugin-antigravity ~/.gemini/config/plugins/pi
-```
 
-重启 Antigravity 并运行 `/skills`，确认已发现 `pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs` 与 `pi-cli-runtime`。
-
-### 方式三：仅对单个工作区生效
-
-```bash
+# 或仅对单个工作区生效
 mkdir -p path/to/project/.agents/plugins
 cp -r pi-plugin-antigravity path/to/project/.agents/plugins/pi
 ```
+
+重启 Antigravity 并运行 `/skills`，确认已发现 `pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs` 与 `pi-cli-runtime`。
 
 ## 快速验证
 
@@ -187,6 +225,7 @@ skills/
   pi-delegate/SKILL.md           /pi-delegate
   pi-jobs/SKILL.md               /pi-jobs
 scripts/
+  install-plugin.mjs             面向 `npx` / `npm` 的独立插件安装与卸载脚本
   pi-runner.mjs                  CLI 主入口
   validate-plugin.mjs            离线清单、Skill/Agent 与语法校验器
   lib/proc.mjs                   二进制解析、参数构造、NDJSON 解析与进程控制

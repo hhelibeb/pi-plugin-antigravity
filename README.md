@@ -46,7 +46,47 @@ flowchart LR
 
 ## Installation
 
-### Option 1: `agy` CLI plugin manager (recommended)
+This package is distributed directly through **GitHub** (no npmjs account or GitHub Packages token required).
+
+### Option 1: One-command install via `npx` (recommended)
+
+```bash
+# Latest default branch
+npx github:hhelibeb/pi-plugin-antigravity
+
+# Pin a specific release tag or SemVer range
+npx github:hhelibeb/pi-plugin-antigravity#v0.1.0
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.1.0"
+```
+
+The installer automatically uses `agy plugin install` when the `agy` CLI is available, and falls back to copying a clean plugin bundle into `~/.gemini/config/plugins/pi`.
+
+Useful flags:
+
+```bash
+# Install into the current workspace only (.agents/plugins/pi)
+npx github:hhelibeb/pi-plugin-antigravity --workspace
+
+# Skip `agy` CLI and copy directly to ~/.gemini/config/plugins/pi
+npx github:hhelibeb/pi-plugin-antigravity --copy
+
+# Uninstall (add --workspace to remove from the current workspace)
+npx github:hhelibeb/pi-plugin-antigravity uninstall
+```
+
+You can also install globally with `npm` (or directly from a GitHub Release `.tgz` tarball without requiring Git):
+
+```bash
+# Install via GitHub shorthand (exposes both `pi-plugin-antigravity` and `pi-runner`)
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.1.0
+pi-plugin-antigravity
+
+# Or install directly from a GitHub Release tarball (no Git required)
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.1.0/pi-plugin-antigravity-0.1.0.tgz
+pi-plugin-antigravity
+```
+
+### Option 2: `agy` CLI from a local clone
 
 ```bash
 git clone https://github.com/hhelibeb/pi-plugin-antigravity.git
@@ -56,20 +96,18 @@ agy plugin list
 
 `agy plugin list` should show `pi` with 6 skills and 1 agent (`pi-rescue`). Update later by running `git pull` followed by `agy plugin install ./pi-plugin-antigravity`, or remove with `agy plugin uninstall pi`.
 
-### Option 2: Global Antigravity plugins directory
+### Option 3: Manual copy (global or single workspace)
 
 ```bash
+# Global Antigravity plugins directory
 cp -r pi-plugin-antigravity ~/.gemini/config/plugins/pi
-```
 
-Restart Antigravity and run `/skills` to verify that `pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, and `pi-cli-runtime` are discovered.
-
-### Option 3: Single workspace
-
-```bash
+# Or a single workspace
 mkdir -p path/to/project/.agents/plugins
 cp -r pi-plugin-antigravity path/to/project/.agents/plugins/pi
 ```
+
+Restart Antigravity and run `/skills` to verify that `pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, and `pi-cli-runtime` are discovered.
 
 ## Quick start
 
@@ -187,6 +225,7 @@ skills/
   pi-delegate/SKILL.md           /pi-delegate
   pi-jobs/SKILL.md               /pi-jobs
 scripts/
+  install-plugin.mjs             Standalone `npx` / `npm` installer and uninstaller for Antigravity
   pi-runner.mjs                  CLI entry point
   validate-plugin.mjs            Offline manifest, skill/agent, and syntax validator
   lib/proc.mjs                   Binary resolution, argv building, NDJSON parsing, process control

@@ -30,10 +30,12 @@ npm run validate
 - `plugin.json`: Antigravity plugin manifest (keep `version` in sync with `package.json`).
 - `skills/*/SKILL.md`: Natural-language skill triggers and slash-command docs.
 - `agents/pi-rescue.md`: Forwarding subagent definition.
-- `scripts/pi-runner.mjs`: Single CLI entry point.
+- `scripts/install-plugin.mjs`: Standalone Antigravity plugin installer/uninstaller exposed as the default `npx`/`npm` binary.
+- `scripts/pi-runner.mjs`: Single CLI entry point for delegating work to `pi`.
 - `scripts/lib/`: Focused modules (`proc.mjs`, `git.mjs`, `jobs.mjs`, `prompt.mjs`, `output.mjs`).
 - `scripts/validate-plugin.mjs`: Zero-dependency CI/local validator.
 - `test/`: Unit and end-to-end tests using `node:test` and `node:assert/strict`.
+- `.github/workflows/release.yml`: Tag-triggered (`v*`) workflow that verifies version alignment, runs tests, packs the npm `.tgz` tarball + `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## Submitting a pull request
 

@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release Tarball
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Verify tag matches package.json and plugin.json versions
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED="${TAG#v}"
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            if (pkg.version !== expected || plugin.version !== expected) {
+              console.error(`Version mismatch: tag=${expected}, package.json=${pkg.version}, plugin.json=${plugin.version}`);
+              process.exit(1);
+            }
+            console.log(`Verified release version ${expected}`);
+          ' "$EXPECTED"
+
+      - name: Validate plugin manifest, skills, agents, and syntax
+        run: npm run check
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Pack npm tarball and compute SHA-256 checksum
+        id: pack
+        shell: bash
+        run: |
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          sha256sum "$TARBALL" > SHA256SUMS.txt
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          ls -lh "$TARBALL" SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Install
+
+          ### One-command Antigravity plugin install (via \`npx\` + GitHub)
+
+          \`\`\`bash
+          npx github:${REPO}#${TAG}
+          \`\`\`
+
+          Install into the current workspace only (\`.agents/plugins/pi\`):
+
+          \`\`\`bash
+          npx github:${REPO}#${TAG} --workspace
+          \`\`\`
+
+          ### Direct \`npm\` tarball install (no Git required)
+
+          \`\`\`bash
+          npm install -g https://github.com/${REPO}/releases/download/${TAG}/${TARBALL}
+          pi-plugin-antigravity
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$TARBALL" SHA256SUMS.txt \
+              --title "$TAG" \
+              --notes-file release-notes.md
+          fi
