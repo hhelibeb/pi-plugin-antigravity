@@ -4,6 +4,7 @@
   <p>在 <strong>Google Antigravity</strong> 中调用本地 <strong>Pi coding agent</strong> CLI 执行代码审查、根因排查与编码委派。零外部依赖，默认最小权限工具白名单。</p>
   <p>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml"><img src="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/hhelibeb/pi-plugin-antigravity/releases/latest"><img src="https://img.shields.io/github/v/release/hhelibeb/pi-plugin-antigravity?color=2f6fed" alt="最新版本" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 22.0.0" />
     <img src="https://img.shields.io/badge/dependencies-0-blue" alt="零依赖" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT 许可证" /></a>

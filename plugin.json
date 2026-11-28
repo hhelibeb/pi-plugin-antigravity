@@ -18,10 +18,18 @@
   "repository": "https://github.com/hhelibeb/pi-plugin-antigravity",
   "license": "MIT",
   "keywords": [
+    "google-antigravity",
+    "antigravity",
+    "antigravity-plugin",
+    "antigravity-skills",
+    "agy",
     "pi",
+    "pi-coding-agent",
+    "pi-agent",
+    "coding-agent",
+    "agent-skills",
     "subagent",
-    "delegation",
     "code-review",
-    "coding-agent"
+    "delegation"
   ]
 }
