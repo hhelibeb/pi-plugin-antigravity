@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Pi RPC mode by default (`--mode rpc`, with `--mode json` fallback)**: `pi-runner.mjs` now drives `pi --mode rpc` over stdin/stdout JSONL by default (avoiding OS argv length limits for large prompts and auto-cancelling blocking `extension_ui_request` dialogs in headless runs).
+- **Mid-run steering and graceful abort**: Added per-job ephemeral `127.0.0.1` Bearer-authenticated RPC control endpoints (`scripts/lib/control.mjs`, cleaned up on exit) and `steer`, `follow-up`, and `abort [--bash] [--keep-queue]` CLI commands (plus foreground stdin `/steer`, `/follow-up`, `/abort`, `/abort-bash` support).
+- **Live observability and stall watchdog**: Both foreground and background runs now register at start and flush throttled live snapshots (phase, active tool duration, turns, live token usage, estimated `$cost`, `contextUsage`, last event age) into `meta.json`; added activity-aware stall detection (`--stall-warn <sec>` / `PI_SUBAGENT_STALL_SEC`, respecting retry backoff) on `stderr` and `status`, plus human-readable `log --summary`.
+
+### Security
+- Documented the per-job loopback RPC control endpoint (`127.0.0.1`, 256-bit Bearer token in `control.json`) and Windows NTFS ACL vs. POSIX `0600` file-permission boundary in `SECURITY.md`.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

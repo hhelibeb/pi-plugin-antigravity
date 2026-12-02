@@ -20,26 +20,27 @@ The plugin bundles:
 
 - **Skills** (`pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, `pi-cli-runtime`) loaded on demand through Antigravity progressive disclosure.
 - **A forwarding subagent** (`pi-rescue`) for delegating substantial debugging or implementation tasks via `invoke_subagent`.
-- **A zero-dependency Node.js runner** (`scripts/pi-runner.mjs`) that invokes `pi --mode json`, streams progress, enforces tool allowlists, and records session history.
+- **A zero-dependency Node.js runner** (`scripts/pi-runner.mjs`) that drives `pi --mode rpc` (with `--mode json` fallback), streams live progress/cost/stall diagnostics, supports mid-run `steer` / `follow-up` / `abort`, enforces tool allowlists, and records session history.
 
 This is an independent community project inspired by [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) and [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity). It is not affiliated with Google or the Pi maintainers.
 
 ## Architecture
 
-No MCP server or private transport is required. `pi-runner.mjs` invokes your local `pi` binary directly over `--mode json` and can also be used standalone from any terminal or CI workflow.
+No MCP server or private transport is required. `pi-runner.mjs` drives your local `pi` binary directly over `--mode rpc` (JSONL over stdin/stdout, with `--mode json` fallback) and can also be used standalone from any terminal or CI workflow.
 
 ```mermaid
 flowchart LR
   A["Antigravity Agent"] -->|"skill: pi / subagent: pi-rescue"| B["pi-runner.mjs"]
-  B -->|"spawn"| C["pi --mode json"]
-  C -->|"NDJSON events"| B
-  B -->|"progress (stderr)"| A
+  A -.->|"steer / follow-up / abort"| B
+  B -->|"JSONL RPC (stdin)"| C["pi --mode rpc"]
+  C -->|"JSONL events (stdout)"| B
+  B -->|"live progress & stall alerts (stderr)"| A
   B -->|"final text (stdout)"| A
 ```
 
 ## Requirements
 
-- **Pi coding agent** `1.7.0` or newer (requires `--mode json`)
+- **Pi coding agent** `1.7.0` or newer (supports `--mode rpc` and `--mode json`)
 - **Configured provider credentials**: run `pi` once and sign in with `/login`, or run `pi auth login <provider>`
 - **Node.js** `22.0.0` or newer (active/maintenance LTS: 22, 24, 26)
 - **Google Antigravity**: `agy` CLI, Antigravity 2.0 app, or Antigravity IDE
@@ -138,7 +139,10 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | "Ask Pi to apply the fix" | `task "<prompt>" --write` |
 | "Ask Pi to fix the bug and run the tests" | `task "<prompt>" --shell` |
 | "Continue the last Pi session" | `task "<prompt>" --resume-last` |
-| "Check Pi run status / result / stop it" | `status` / `result` / `cancel` |
+| "Steer a running Pi task mid-turn" | `steer [job-id] "<instruction>"` |
+| "Queue a follow-up for a running Pi task" | `follow-up [job-id] "<instruction>"` |
+| "Gracefully abort a running Pi task (or stuck bash)" | `abort [job-id] [--bash]` |
+| "Check Pi run status / summary log / result / kill" | `status` / `log --summary` / `result` / `cancel` |
 
 In the `agy` CLI, companion skills are also directly invocable as slash commands: `/pi-setup`, `/pi-review`, `/pi-delegate`, and `/pi-jobs`.
 
@@ -172,13 +176,15 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability repor
 Stored job layout:
 
 ```text
-meta.json    status, mode, phase, prompt summary, pid, childPid, sessionId, usage, exitCode
-argv.json    exact pi argv for background runs (kept separate from meta.json)
-pi.log       raw NDJSON event stream (background runs)
-output.txt   final assistant output
+meta.json     status, mode, runMode, live phase/activeTool, turns, usage/cost, lastEventAt, pid, sessionId
+argv.json     exact pi argv for background runs (kept separate from meta.json)
+prompt.txt    full prompt for background RPC runs (kept separate from meta.json)
+control.json  ephemeral 127.0.0.1 Bearer-authenticated RPC control endpoint (removed on exit)
+pi.log        raw NDJSON event stream (foreground and background runs)
+output.txt    final assistant output
 ```
 
-Use `status [--all]`, `result [job-id]`, `log [job-id] --tail 40`, `cancel [job-id]`, and `prune [--days 14]` to inspect and maintain stored runs.
+Use `status [--all]`, `steer [job-id] "<msg>"`, `follow-up [job-id] "<msg>"`, `abort [job-id] [--bash]`, `result [job-id]`, `log [job-id] --summary`, `cancel [job-id]`, and `prune [--days 14]` to monitor, steer, and maintain runs.
 
 ## Large prompts
 
@@ -197,6 +203,8 @@ When a prompt exceeds the byte budget (`24,000` bytes on Windows, `100,000` byte
 | --- | --- |
 | `PI_BIN` | Explicit path to the `pi` binary when not on `PATH` |
 | `PI_SUBAGENT_MODEL` | Explicit default model override for delegated runs |
+| `PI_SUBAGENT_MODE` | Default Pi protocol mode: `rpc` (default) or `json` |
+| `PI_SUBAGENT_STALL_SEC` | Silence threshold in seconds before stall warnings (default `300`; `0` disables) |
 | `PI_SUBAGENT_JOBS` | Custom directory for stored run metadata and logs |
 | `PI_SUBAGENT_PROMPTS` | Custom directory for materialized oversized prompt files |
 | `PI_SUBAGENT_MAX_ARG_BYTES` | Byte budget threshold for prompt materialization |
@@ -229,7 +237,8 @@ scripts/
   install-plugin.mjs             Standalone `npx` / `npm` installer and uninstaller for Antigravity
   pi-runner.mjs                  CLI entry point
   validate-plugin.mjs            Offline manifest, skill/agent, and syntax validator
-  lib/proc.mjs                   Binary resolution, argv building, NDJSON parsing, process control
+  lib/proc.mjs                   Binary resolution, argv building, JSON/RPC runner, stall watchdog
+  lib/control.mjs                Per-job 127.0.0.1 Bearer-authenticated RPC control server and client
   lib/git.mjs                    Git diff scoping, untracked file reading, review prompt builder
   lib/jobs.mjs                   Atomic on-disk job store and reconciliation
   lib/prompt.mjs                 Oversized prompt materialization and cleanup

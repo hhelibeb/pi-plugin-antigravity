@@ -5,7 +5,7 @@ description: Runtime specification for invoking the bundled pi-runner.mjs CLI th
 
 # Pi CLI runtime contract
 
-`pi-runner.mjs` drives the local `pi` binary via `pi --mode json` with zero external dependencies:
+`pi-runner.mjs` drives the local `pi` binary via `pi --mode rpc` (default, with `--mode json` fallback) with zero external dependencies:
 
 ```bash
 node "<plugin-root>/scripts/pi-runner.mjs" <command> [options] [args...]
@@ -20,14 +20,17 @@ node "<plugin-root>/scripts/pi-runner.mjs" <command> [options] [args...]
 | `setup` | Verify `pi` binary, auth, default model, git repo, and job store | `--json` |
 | `review [focus]` | Read-only code review of git changes | `--base <ref>`, `--focus <text>`, `--output <file>`, `--json` |
 | `adversarial-review [focus]` | Read-only design review challenging assumptions and trade-offs | same as `review` |
-| `task "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--output <file>`, `--json`, `--background` |
-| `status [id]` | List runs in this directory or inspect one run | `--all`, `--json` |
+| `task "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--mode <rpc\|json>`, `--stall-warn <sec>`, `--output <file>`, `--json`, `--background` |
+| `steer [id] "<msg>"` | Inject a mid-run steering instruction into a running RPC job | `--job <id>`, `--stdin`, `--json` |
+| `follow-up [id] "<msg>"` | Queue a follow-up instruction after the current run settles | `--job <id>`, `--stdin`, `--json` |
+| `abort [id]` | Gracefully abort a running RPC job (or only its active bash tool) | `--job <id>`, `--bash`, `--keep-queue`, `--json` |
+| `status [id]` | List runs or show live phase, cost, activity age, and stall warnings | `--all`, `--stall-warn <sec>`, `--json` |
 | `result [id]` | Print the final output of a finished run | `--json` |
-| `cancel [id]` | Terminate a running background job and its Pi process | — |
-| `log [id]` | Tail the raw NDJSON event log of a background job | `--tail <n>` |
+| `cancel [id]` | Force-terminate a running job and its Pi process tree | — |
+| `log [id]` | Tail the raw NDJSON log or a readable summary timeline | `--tail <n>`, `--summary` |
 | `prune` | Remove finished jobs and temp prompt files older than N days | `--days <n>` |
 
-Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `task`, `status`, and `result` accept `--json`. Unknown options and missing option values exit with code `2`.
+Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `task`, `steer`, `follow-up`, `abort`, `status`, and `result` accept `--json`. Unknown options and missing option values exit with code `2`.
 
 ## Runtime guarantees
 
@@ -35,7 +38,8 @@ Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `t
   - `review` and `adversarial-review` are locked to `read,grep,find,ls` (`--write`, `--shell`, and `--tools` are ignored with a warning).
   - `task` defaults to `read,grep,find,ls`. `--write` adds `edit,write`; `--shell` adds `edit,write,bash,powershell`; `--tools a,b,c` replaces the preset.
 - **Model resolution**: `--model` is only passed to `pi` when explicitly specified via `--model` or `PI_SUBAGENT_MODEL`. Otherwise `pi` resolves its own configured default model and provider credentials.
-- **Oversized prompt materialization**: Prompts exceeding the OS argv budget (24,000 bytes on Windows, 100,000 bytes on POSIX, configurable via `PI_SUBAGENT_MAX_ARG_BYTES`) are written to `${PI_SUBAGENT_PROMPTS:-<tmpdir>/pi-antigravity-prompts}` and passed as a file pointer for Pi's `read` tool. If custom `--tools` omits `read`, the runner adds `read` automatically with a warning.
+- **Oversized prompt handling**: In `--mode rpc` (default), prompts travel over stdin JSONL with no OS argv ceiling. In `--mode json`, prompts exceeding the OS argv budget (24,000 bytes on Windows, 100,000 bytes on POSIX, configurable via `PI_SUBAGENT_MAX_ARG_BYTES`) are written to `${PI_SUBAGENT_PROMPTS:-<tmpdir>/pi-antigravity-prompts}` and passed as a file pointer for Pi's `read` tool (adding `read` automatically if custom `--tools` omits it).
+- **Mid-run steering & live observability**: Each running RPC job (foreground or background) registers in the job store at start, writes throttled live snapshots (phase, active tool duration, turns, token usage, estimated cost, last event timestamp, stall warnings), and opens an ephemeral `127.0.0.1` Bearer-authenticated control endpoint (`control.json`, mode `0600` on POSIX, removed on exit) for `steer`, `follow-up`, and `abort [--bash]`. Note: `steer` queues for after the current tool finishes; use `abort --bash` to interrupt a stuck shell command.
 - **Prompt boundary hardening**: Review prompts wrap diffs and untracked files in dynamically sized backtick fences to prevent Markdown fence breakout and mark repository contents as untrusted data.
 - **Session continuity**: Both foreground and background runs record their Pi `sessionId` in `${PI_SUBAGENT_JOBS:-~/.pi/agent/antigravity-plugin/jobs}/<job-id>/meta.json`, enabling `--resume-last` in the same directory.
 - **Foreground vs `--background`**:

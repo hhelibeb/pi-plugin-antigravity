@@ -4,8 +4,8 @@ Thanks for your interest in contributing! This project is intentionally lightwei
 
 ## Design principles
 
-1. **Zero external runtime dependencies**: Use only Node.js built-in modules (`node:fs`, `node:path`, `node:child_process`, `node:crypto`, `node:os`, `node:url`, `node:test`).
-2. **Host-agnostic runner**: `scripts/pi-runner.mjs` and `scripts/lib/*` must not depend on Antigravity internals. They only drive the `pi` binary via `--mode json`.
+1. **Zero external runtime dependencies**: Use only Node.js built-in modules (`node:fs`, `node:path`, `node:child_process`, `node:crypto`, `node:http`, `node:os`, `node:url`, `node:test`).
+2. **Host-agnostic runner**: `scripts/pi-runner.mjs` and `scripts/lib/*` must not depend on Antigravity internals. They only drive the `pi` binary via `--mode rpc` (default) or `--mode json`.
 3. **Fail closed on safety**:
    - `review` and `adversarial-review` are always pinned to the read-only tool allowlist (`read,grep,find,ls`).
    - Unknown flags or missing flag values must exit with code `2` before spawning `pi`.
@@ -32,7 +32,7 @@ npm run validate
 - `agents/pi-rescue.md`: Forwarding subagent definition.
 - `scripts/install-plugin.mjs`: Standalone Antigravity plugin installer/uninstaller exposed as the default `npx`/`npm` binary.
 - `scripts/pi-runner.mjs`: Single CLI entry point for delegating work to `pi`.
-- `scripts/lib/`: Focused modules (`proc.mjs`, `git.mjs`, `jobs.mjs`, `prompt.mjs`, `output.mjs`).
+- `scripts/lib/`: Focused modules (`proc.mjs`, `control.mjs`, `git.mjs`, `jobs.mjs`, `prompt.mjs`, `output.mjs`).
 - `scripts/validate-plugin.mjs`: Zero-dependency CI/local validator.
 - `test/`: Unit and end-to-end tests using `node:test` and `node:assert/strict`.
 - `.github/workflows/release.yml`: Tag-triggered (`v*`) workflow that verifies version alignment, runs tests, packs the npm `.tgz` tarball + `SHA256SUMS.txt`, and publishes a GitHub Release.

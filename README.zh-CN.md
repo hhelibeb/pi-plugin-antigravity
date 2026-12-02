@@ -20,26 +20,27 @@
 
 - **Skills（技能）**：`pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs`、`pi-cli-runtime`，通过 Antigravity 的渐进式披露按需加载。
 - **子代理（Subagent）**：`pi-rescue`，可通过 `invoke_subagent` 转发复杂调试或实现任务。
-- **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，负责调用 `pi --mode json`、流式输出进度、强制工具白名单并记录会话历史。
+- **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，默认通过 `pi --mode rpc`（支持回退 `--mode json`）驱动 Pi，提供实时阶段/成本/卡死预警、运行中 `steer` / `follow-up` / `abort` 纠偏、工具白名单与会话历史记录。
 
 本项目是独立社区开源项目，设计参考了 [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) 与 [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity)，与 Google 或 Pi 官方维护者无隶属关系。
 
 ## 架构
 
-插件不依赖 MCP 服务或私有通信协议，直接通过标准 CLI（`pi --mode json`）驱动本地 `pi` 可执行文件，因此也可以在任意终端或 CI 环境中独立调用。
+插件不依赖 MCP 服务或私有通信协议，默认直接通过标准 CLI（`pi --mode rpc`，基于 stdin/stdout JSONL 协议，兼容 `--mode json`）驱动本地 `pi` 可执行文件，因此也可以在任意终端或 CI 环境中独立调用。
 
 ```mermaid
 flowchart LR
   A["Antigravity 代理"] -->|"skill: pi / subagent: pi-rescue"| B["pi-runner.mjs"]
-  B -->|"spawn"| C["pi --mode json"]
-  C -->|"NDJSON 事件流"| B
-  B -->|"执行进度 (stderr)"| A
+  A -.->|"steer / follow-up / abort"| B
+  B -->|"JSONL RPC (stdin)"| C["pi --mode rpc"]
+  C -->|"JSONL 事件流 (stdout)"| B
+  B -->|"实时进度与卡死预警 (stderr)"| A
   B -->|"最终文本 (stdout)"| A
 ```
 
 ## 环境要求
 
-- **Pi coding agent** `1.7.0` 及以上版本（需要 `--mode json`）
+- **Pi coding agent** `1.7.0` 及以上版本（支持 `--mode rpc` 与 `--mode json`）
 - **已完成模型认证**：运行一次 `pi` 并执行 `/login`，或运行 `pi auth login <provider>`
 - **Node.js** `22.0.0` 及以上版本（官方维护期 LTS：22、24、26）
 - **Google Antigravity**：`agy` CLI、Antigravity 2.0 应用或 Antigravity IDE
@@ -138,7 +139,10 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | “让 Pi 直接修改文件修复问题” | `task "<提示词>" --write` |
 | “让 Pi 修复并运行测试” | `task "<提示词>" --shell` |
 | “继续上一次的 Pi 会话” | `task "<提示词>" --resume-last` |
-| “查看 Pi 任务状态 / 结果 / 取消任务” | `status` / `result` / `cancel` |
+| “中途给正在运行的 Pi 任务纠偏” | `steer [job-id] "<纠偏指令>"` |
+| “给正在运行的 Pi 任务追加后续步骤” | `follow-up [job-id] "<后续指令>"` |
+| “优雅中止当前 Pi 任务（或仅打断卡住的 bash）” | `abort [job-id] [--bash]` |
+| “查看 Pi 任务状态 / 摘要日志 / 结果 / 强杀” | `status` / `log --summary` / `result` / `cancel` |
 
 在 `agy` CLI 中，也可以直接通过斜杠命令触发：`/pi-setup`、`/pi-review`、`/pi-delegate`、`/pi-jobs`。
 
@@ -172,13 +176,15 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 任务记录目录结构：
 
 ```text
-meta.json    状态、模式、阶段、提示词摘要、pid、childPid、sessionId、token 用量与退出码
-argv.json    后台任务完整的 pi 启动参数（与 meta.json 分离存储）
-pi.log       原始 NDJSON 事件流（后台任务）
-output.txt   最终助手输出文本
+meta.json     状态、模式、实时阶段/活跃工具、轮次、token/成本估算、最近事件时间、pid、sessionId
+argv.json     后台任务完整的 pi 启动参数（与 meta.json 分离存储）
+prompt.txt    后台 RPC 任务的完整提示词（与 meta.json 分离存储）
+control.json  单任务临时 127.0.0.1 Bearer 鉴权控制端点（任务结束自动删除）
+pi.log        原始 NDJSON 事件流（前台与后台任务均实时记录）
+output.txt    最终助手输出文本
 ```
 
-可通过 `status [--all]`、`result [job-id]`、`log [job-id] --tail 40`、`cancel [job-id]` 与 `prune [--days 14]` 查看或清理历史记录。
+可通过 `status [--all]`、`steer [job-id] "<指令>"`、`follow-up [job-id] "<指令>"`、`abort [job-id] [--bash]`、`result [job-id]`、`log [job-id] --summary`、`cancel [job-id]` 与 `prune [--days 14]` 监控、纠偏或清理任务记录。
 
 ## 超长提示词处理
 
@@ -197,6 +203,8 @@ output.txt   最终助手输出文本
 | --- | --- |
 | `PI_BIN` | 指定 `pi` 可执行文件路径（不在 `PATH` 中时使用） |
 | `PI_SUBAGENT_MODEL` | 显式覆盖委派任务的默认模型 |
+| `PI_SUBAGENT_MODE` | 默认 Pi 协议模式：`rpc`（默认）或 `json` |
+| `PI_SUBAGENT_STALL_SEC` | 无新事件触发卡死预警的静默秒数阈值（默认 `300`，`0` 禁用） |
 | `PI_SUBAGENT_JOBS` | 自定义任务元数据与日志存储目录 |
 | `PI_SUBAGENT_PROMPTS` | 自定义超长提示词临时文件目录 |
 | `PI_SUBAGENT_MAX_ARG_BYTES` | 覆盖触发提示词落盘的字节阈值 |
@@ -229,7 +237,8 @@ scripts/
   install-plugin.mjs             面向 `npx` / `npm` 的独立插件安装与卸载脚本
   pi-runner.mjs                  CLI 主入口
   validate-plugin.mjs            离线清单、Skill/Agent 与语法校验器
-  lib/proc.mjs                   二进制解析、参数构造、NDJSON 解析与进程控制
+  lib/proc.mjs                   二进制解析、参数构造、JSON/RPC 运行器与静默卡死监测
+  lib/control.mjs                单任务 127.0.0.1 Bearer 鉴权 RPC 控制服务端与客户端
   lib/git.mjs                    Git 变更采集、未跟踪文件读取与审查提示词构建
   lib/jobs.mjs                   原子写入的本地任务存储与状态校正
   lib/prompt.mjs                 超长提示词落盘与过期清理

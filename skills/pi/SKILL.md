@@ -30,13 +30,18 @@ Resolve the script path once per session and reuse it:
 | Delegate a task that edits files | `node "$RUNNER" task "<prompt>" --write` |
 | Delegate a task that runs commands or tests | `node "$RUNNER" task "<prompt>" --shell` |
 | Continue the previous Pi session in this directory | add `--resume-last` |
-| Inspect recorded runs or background jobs | `node "$RUNNER" status [job-id] [--all]` |
+| Steer a running Pi job mid-turn | `node "$RUNNER" steer [job-id] "<instruction>"` |
+| Queue a follow-up for a running Pi job | `node "$RUNNER" follow-up [job-id] "<instruction>"` |
+| Gracefully abort a running Pi job (or stuck bash) | `node "$RUNNER" abort [job-id] [--bash]` |
+| Inspect recorded runs, live phase, cost, or stall alerts | `node "$RUNNER" status [job-id] [--all]` |
+| Read a readable timeline of a job's events | `node "$RUNNER" log [job-id] --summary` |
 | Fetch the output of a recorded run | `node "$RUNNER" result [job-id]` |
-| Stop a running background job | `node "$RUNNER" cancel [job-id]` |
+| Force-stop a running job | `node "$RUNNER" cancel [job-id]` |
 
 ## 3. Execution model
 
 - **Prefer foreground execution inside Antigravity**: Long-running Pi tasks (refactors, reviews, `--write`/`--shell` work) can take several minutes. Run `pi-runner.mjs` in the foreground and let Antigravity's `run_command` background the command asynchronously and notify you upon completion.
+- **Mid-run steering & live status**: Runs default to Pi `--mode rpc` and register in the job store immediately at startup, so `status`, `log --summary`, `steer`, `follow-up`, and `abort [--bash]` work on both foreground and `--background` runs.
 - **Avoid `--background` inside Windows tool shells**: Closing a Windows `run_command` shell can terminate detached child processes before they finish. Reserve `--background` for standalone terminals or environments that preserve detached process trees.
 - **Session history**: Both foreground and background runs record their Pi session ID in the local job store, so `--resume-last` works across runs in the same directory.
 

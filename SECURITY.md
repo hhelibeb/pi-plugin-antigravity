@@ -10,9 +10,14 @@
 - **Project trust (`--approve` / `--no-project-trust`)**: Non-interactive runs pass `--approve` by default so trust prompts do not hang. Pass `--no-project-trust` in untrusted repositories to send `--no-approve` instead.
 - **Untrusted repository content (prompt injection)**: Code reviews inline repository diffs and small untracked files (skipping symlinks and binary files). `buildReviewPrompt` wraps repository content in dynamically sized Markdown backtick fences to prevent fence breakout and instructs Pi to treat diffs and file contents strictly as untrusted data.
 - **Strict argument parsing**: Unknown flags and missing option values exit with code `2` before spawning `pi`, preventing typos from altering tool permissions or injecting flags.
-- **Process termination**: Timeouts and `cancel` terminate both the worker and the tracked Pi process tree (`SIGTERM` escalating to `SIGKILL` on POSIX; `taskkill /t /f` on Windows).
-- **Job store isolation**: Job IDs are validated as single path segments (`^[A-Za-z0-9._-]+$`) to prevent directory traversal in `status`, `result`, `log`, `cancel`, and `prune`.
-- **No credential storage**: The plugin never reads, stores, or transmits API keys; authentication is delegated to the `pi` CLI.
+- **Process termination**: Timeouts and `cancel` terminate both the worker and the tracked Pi process tree (`SIGTERM` escalating to `SIGKILL` on POSIX; `taskkill /t /f` on Windows). `abort` sends an orderly RPC abort so Pi can clean up and preserve session history.
+- **Per-job RPC control endpoint (`127.0.0.1` + `control.json`)**:
+  - Each active RPC run binds an ephemeral HTTP control server strictly on `127.0.0.1` (never `0.0.0.0`) with a random 256-bit Bearer token compared in constant time (`crypto.timingSafeEqual`) and a 1 MiB request body cap.
+  - Connection details (`port`, `token`, `pid`) are stored in `<jobsRoot>/<job-id>/control.json` (never in `meta.json`, so `status --json` does not expose tokens) and deleted on exit or dead-PID reconciliation.
+  - **OS file-permission boundary**: On POSIX systems, `control.json` is written with mode `0600` (owner-only). On Windows, Node.js ignores POSIX file mode bits, so confidentiality of `control.json` relies on the user's profile NTFS ACL (`%USERPROFILE%\.pi\agent\...`); avoid placing `PI_SUBAGENT_JOBS` in a world-readable directory on shared Windows hosts.
+  - Any local process running as the same OS user that can read `control.json` can send `steer`, `follow-up`, or `abort` instructions to that active job (within the job's existing `--tools` allowlist).
+- **Job store isolation**: Job IDs are validated as single path segments (`^[A-Za-z0-9._-]+$`) to prevent directory traversal in `status`, `steer`, `follow-up`, `abort`, `result`, `log`, `cancel`, and `prune`.
+- **No provider credential storage**: The plugin never reads, stores, or transmits model API keys or OAuth tokens; provider authentication is delegated to the `pi` CLI.
 
 ## Supported versions
 
