@@ -10,6 +10,7 @@ import {
   applyEvent,
   buildPiArgs,
   createRunState,
+  effectiveUsage,
   parseEvent,
   quoteCmdArg,
   resolveNpmShimCli,
@@ -263,4 +264,118 @@ test("quoteCmdArg flattens newlines so cmd.exe fallback cannot split commands", 
   const quoted = quoteCmdArg("line1\nwhoami\r\necho pwned");
   assert.ok(!quoted.includes("\n"), "newline must not remain");
   assert.ok(!quoted.includes("\r"), "carriage return must not remain");
+});
+
+test("buildPiArgs supports rpc mode without -p or trailing prompt", () => {
+  const args = buildPiArgs({
+    mode: "rpc",
+    prompt: "sent over stdin instead",
+    preset: "edit",
+    model: "anthropic/claude-sonnet",
+    sessionId: "sess-rpc",
+    projectTrust: true,
+  });
+  assert.equal(args[0], "--mode");
+  assert.equal(args[1], "rpc");
+  assert.ok(!args.includes("-p"));
+  assert.ok(!args.includes("--"));
+  assert.ok(!args.includes("sent over stdin instead"));
+  assert.ok(args.includes("--session-id"));
+  assert.ok(args.includes("--approve"));
+});
+
+test("applyEvent tracks live phases, active tools, retries, compactions, queues, and effectiveUsage", () => {
+  const state = createRunState();
+  const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+
+  applyEvent(state, { type: "turn_start" }, t0);
+  assert.equal(state.turns, 1);
+  assert.equal(state.phase, "thinking");
+  assert.equal(state.lastEventAt, "2026-12-01T00:00:00.000Z");
+
+  // Extension UI status ticks must not overwrite lastEventAt.
+  applyEvent(state, { type: "extension_ui_request", method: "setStatus" }, t0 + 60_000);
+  assert.equal(state.lastEventAt, "2026-12-01T00:00:00.000Z");
+
+  applyEvent(
+    state,
+    {
+      type: "message_update",
+      usage: { input: 100, output: 20, totalTokens: 120, cost: { total: 0.002 } },
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hi" },
+    },
+    t0 + 1000,
+  );
+  assert.equal(state.phase, "streaming");
+  assert.equal(effectiveUsage(state).totalTokens, 120);
+  assert.equal(effectiveUsage(state).cost, 0.002);
+
+  applyEvent(
+    state,
+    { type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "npm test" } },
+    t0 + 2000,
+  );
+  assert.equal(state.phase, "tool");
+  assert.equal(state.activeTool.name, "bash");
+  assert.equal(state.activeTool.summary, "bash(npm test)");
+
+  applyEvent(state, { type: "tool_execution_end", toolCallId: "c1", toolName: "bash", isError: false }, t0 + 5000);
+  assert.equal(state.activeTool, null);
+  assert.equal(state.phase, "thinking");
+
+  const retryLine = applyEvent(
+    state,
+    { type: "auto_retry_start", attempt: 2, maxAttempts: 3, delayMs: 4000, errorMessage: "429 rate limit" },
+    t0 + 6000,
+  );
+  assert.match(retryLine, /retry attempt 2\/3/);
+  assert.equal(state.phase, "retrying");
+  assert.equal(state.retry.delayMs, 4000);
+
+  applyEvent(state, { type: "auto_retry_end", success: true, attempt: 2 }, t0 + 10_000);
+  assert.equal(state.retry, null);
+  assert.equal(state.phase, "thinking");
+
+  const compactLine = applyEvent(state, { type: "compaction_start", reason: "threshold" }, t0 + 11_000);
+  assert.match(compactLine, /compacting context \(threshold\)/);
+  assert.equal(state.phase, "compacting");
+  applyEvent(
+    state,
+    { type: "compaction_end", result: { usage: { input: 50, output: 10, totalTokens: 60, cost: { total: 0.001 } } } },
+    t0 + 12_000,
+  );
+  assert.equal(state.usage.totalTokens, 60);
+
+  applyEvent(state, { type: "queue_update", steering: ["focus on tests"], followUp: ["summarize"] }, t0 + 13_000);
+  assert.deepEqual(state.pendingSteers, ["focus on tests"]);
+  assert.deepEqual(state.pendingFollowUps, ["summarize"]);
+
+  applyEvent(state, { type: "agent_settled", aborted: false }, t0 + 14_000);
+  assert.equal(state.settled, true);
+  assert.equal(state.aborted, false);
+  assert.equal(state.phase, "completed");
+});
+
+test("parseArgv recognizes new L1/L2 flags", () => {
+  const parsed = parseArgv([
+    "steer",
+    "--job=task-1",
+    "--stdin",
+    "--json",
+  ]);
+  assert.equal(parsed.command, "steer");
+  assert.equal(parsed.flags.job, "task-1");
+  assert.equal(parsed.flags.stdin, true);
+  assert.equal(parsed.flags.json, true);
+  assert.deepEqual(parsed.unknown, []);
+
+  const abortParsed = parseArgv(["abort", "--bash", "--keep-queue"]);
+  assert.equal(abortParsed.flags.bash, true);
+  assert.equal(abortParsed.flags["keep-queue"], true);
+  assert.deepEqual(abortParsed.unknown, []);
+
+  const taskParsed = parseArgv(["task", "--mode", "json", "--stall-warn", "120", "hello"]);
+  assert.equal(taskParsed.flags.mode, "json");
+  assert.equal(taskParsed.flags["stall-warn"], "120");
+  assert.deepEqual(taskParsed.unknown, []);
 });

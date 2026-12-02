@@ -18,15 +18,22 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildPiArgs,
+  effectiveUsage,
+  isHighSignalEvent,
   killTree,
   killTreeWithEscalation,
   probeSetup,
   runPi,
+  runPiRpc,
 } from "./lib/proc.mjs";
+import { attachStdinControl, sendControl, startControlServer } from "./lib/control.mjs";
 import { buildReviewPrompt, isGitRepo, readUntracked, resolveReviewTarget } from "./lib/git.mjs";
 import {
   TERMINAL_STATES,
+  assessStall,
   createJob,
+  defaultStallWarnMs,
+  hasActiveControl,
   jobsRoot,
   liveStats,
   listJobs,
@@ -37,15 +44,30 @@ import {
   pruneJobs,
   readArgv,
   readMeta,
-  reconcile,
-  resolveJobId,
   readOutput,
+  readPrompt,
+  readRawLog,
+  reconcile,
+  removeControlFile,
+  resolveJobId,
   tailLog,
   updateMeta,
   writeArgv,
+  writePrompt,
 } from "./lib/jobs.mjs";
 import { materializePrompt, prunePromptFiles, promptsRoot } from "./lib/prompt.mjs";
-import { elapsedOf, formatDuration, formatUsage, oneLine, shortJobId, table, warn } from "./lib/output.mjs";
+import {
+  elapsedOf,
+  formatAge,
+  formatDuration,
+  formatLogSummary,
+  formatPhase,
+  formatUsage,
+  oneLine,
+  shortJobId,
+  table,
+  warn,
+} from "./lib/output.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 const ROOT_DIR = path.resolve(path.dirname(SELF), "..");
@@ -54,6 +76,9 @@ const VALUE_FLAGS = new Set([
   "model",
   "thinking",
   "timeout",
+  "stall-warn",
+  "mode",
+  "job",
   "tools",
   "base",
   "focus",
@@ -73,6 +98,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-project-trust",
   "all",
   "quiet",
+  "summary",
+  "bash",
+  "keep-queue",
+  "stdin",
   "help",
   "version",
 ]);
@@ -230,12 +259,31 @@ function resumeSessionId(cwd) {
   return job ? job.sessionId : null;
 }
 
+/** Resolve execution mode: `--mode` flag > `PI_SUBAGENT_MODE` > default `rpc`. */
+function resolveRunMode(flags) {
+  const raw = (flagString(flags, "mode") || (process.env.PI_SUBAGENT_MODE || "").trim() || "rpc").toLowerCase();
+  if (raw === "rpc" || raw === "json") return { mode: raw, error: null };
+  return { mode: null, error: `invalid --mode "${raw}" (expected "rpc" or "json")` };
+}
+
+/** Resolve stall-warning threshold in ms (0 disables). */
+function resolveStallWarnMs(flags) {
+  const raw = flagString(flags, "stall-warn");
+  if (raw === null) return defaultStallWarnMs();
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 0) return defaultStallWarnMs();
+  return seconds === 0 ? 0 : Math.floor(seconds * 1000);
+}
+
 /**
  * Assemble the pi argv plus the metadata the caller wants to report.
  * @param {object} o
- * @returns {{ args: string[], model: string | null, preset: string, sessionId: string | null, promptFile: string | null }}
+ * @returns {{ mode: "rpc" | "json", args: string[], prompt: string, model: string | null, preset: string, sessionId: string | null, promptFile: string | null, error?: string }}
  */
 function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePreset = null }) {
+  const { mode, error } = resolveRunMode(flags);
+  if (error) return { mode: "rpc", args: [], prompt, model: null, preset: "readonly", sessionId: null, promptFile: null, error };
+
   // Only pass `--model` when explicitly requested via flag or PI_SUBAGENT_MODEL.
   // Otherwise let `pi` resolve its own default model and provider credentials.
   const model = flagString(flags, "model") || (process.env.PI_SUBAGENT_MODEL || "").trim() || null;
@@ -256,18 +304,30 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
     tools = null;
   }
 
-  // argv is size-limited by the OS; oversized prompts travel as a temp file.
-  const materialized = materializePrompt(prompt, { label: "prompt" });
-  if (materialized.file) {
-    warn(`prompt is ${materialized.bytes} bytes (over the ${materialized.limit}-byte argv limit) — pi will read it from ${materialized.file}`);
-    if (tools && !tools.includes("read")) {
-      tools = ["read", ...tools];
-      warn('oversized prompt requires file reading — adding "read" to --tools');
+  let effectivePrompt = prompt;
+  let promptFile = null;
+
+  // In `json` mode, prompts travel on argv which is size-limited by the OS;
+  // oversized prompts travel as a temp file. In `rpc` mode, prompts travel over
+  // stdin JSONL with no OS argv ceiling.
+  if (mode === "json") {
+    const materialized = materializePrompt(prompt, { label: "prompt" });
+    effectivePrompt = materialized.prompt;
+    promptFile = materialized.file;
+    if (materialized.file) {
+      warn(
+        `prompt is ${materialized.bytes} bytes (over the ${materialized.limit}-byte argv limit) — pi will read it from ${materialized.file}`,
+      );
+      if (tools && !tools.includes("read")) {
+        tools = ["read", ...tools];
+        warn('oversized prompt requires file reading — adding "read" to --tools');
+      }
     }
   }
 
   const args = buildPiArgs({
-    prompt: materialized.prompt,
+    mode,
+    prompt: effectivePrompt,
     model,
     thinking: flagString(flags, "thinking"),
     preset,
@@ -277,7 +337,7 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
     projectTrust: flagBool(flags, "no-project-trust") ? false : true,
   });
 
-  return { args, model, preset, sessionId, promptFile: materialized.file };
+  return { mode, args, prompt: effectivePrompt, model, preset, sessionId, promptFile };
 }
 
 /** 0 disables the timeout; the default differs per command. */
@@ -290,62 +350,248 @@ function timeoutMs(flags, defaultMs) {
 }
 
 /**
+ * Throttled live snapshot writer that keeps `meta.json` fresh during a run
+ * without rewriting the file on every streaming delta token.
+ */
+function createSnapshotUpdater(jobId, { throttleMs = 1000 } = {}) {
+  let lastWriteMs = 0;
+
+  return (state, event, { force = false } = {}) => {
+    if (!jobId) return;
+    const now = Date.now();
+    const highSignal = force || isHighSignalEvent(event) || event?.type === "runner_control";
+    if (!highSignal && now - lastWriteMs < throttleMs) return;
+
+    try {
+      const current = readMeta(jobId);
+      if (!current || TERMINAL_STATES.includes(current.status)) return;
+      lastWriteMs = now;
+      updateMeta(jobId, {
+        phase: state.phase || current.phase,
+        phaseDetail: state.phaseDetail ?? null,
+        toolCalls: state.toolCalls,
+        turns: state.turns,
+        lastTool: state.lastTool,
+        activeTool: state.activeTool,
+        sessionId: state.sessionId || current.sessionId || null,
+        usage: effectiveUsage(state),
+        lastEventAt: state.lastEventAt,
+        lastEventType: state.lastEventType,
+        retry: state.retry,
+        pendingSteersCount: state.pendingSteers.length,
+        pendingFollowUpsCount: state.pendingFollowUps.length,
+        steersSent: state.steersSent,
+        followUpsSent: state.followUpsSent,
+        ...(state.contextUsage ? { contextUsage: state.contextUsage } : {}),
+      });
+    } catch {
+      /* best effort: never break a run if the job store becomes unwritable */
+    }
+  };
+}
+
+/** Map a finished run result to its terminal status and phase description. */
+function terminalOutcome(result) {
+  if (result.timedOut) return { status: "timed_out", phase: "timed out" };
+  if (result.aborted) return { status: "cancelled", phase: "aborted by user" };
+  if (result.code === 0) return { status: "finished", phase: "completed" };
+  return { status: "failed", phase: "pi exited non-zero" };
+}
+
+/**
+ * Race-free lifecycle wrapper for a per-job RPC control server.
+ *
+ * Ensures that even if Pi exits before `startControlServer()` finishes binding
+ * its loopback socket, `close()` awaits the in-flight promise, immediately
+ * shuts the server down, prevents stale `controllable: true` writes, and
+ * removes `control.json`.
+ */
+function createControlLifecycle(jobId) {
+  let startPromise = null;
+  let closing = false;
+  let closed = false;
+
+  return {
+    start(controller) {
+      if (!jobId || closing || startPromise) return;
+      startPromise = startControlServer(jobId, controller)
+        .then((srv) => {
+          if (closing) {
+            return srv.close().then(() => null);
+          }
+          try {
+            const current = readMeta(jobId);
+            if (current && !TERMINAL_STATES.includes(current.status)) {
+              updateMeta(jobId, { controllable: true });
+            }
+          } catch {
+            /* best effort */
+          }
+          return srv;
+        })
+        .catch(() => null);
+    },
+
+    async close() {
+      closing = true;
+      if (closed) return;
+      closed = true;
+      const srv = startPromise ? await startPromise : null;
+      if (srv) {
+        await srv.close();
+      } else if (jobId) {
+        removeControlFile(jobId);
+      }
+    },
+  };
+}
+
+/**
  * Run in the foreground: progress on stderr, model text (or JSON) on stdout.
- * Records a lightweight job entry on completion so `--resume-last`, `status`,
- * and `result` work consistently across foreground and background runs.
+ * Registers a live job entry at start (best-effort) so `status`, `log`,
+ * `steer`, `follow-up`, `abort`, and `--resume-last` work seamlessly on
+ * foreground runs as well as `--background` runs.
  * @param {object} o
  */
 async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutput }) {
   const started = Date.now();
   const startedAt = new Date(started).toISOString();
-  const result = await runPi({
-    args: invocation.args,
-    cwd,
-    timeoutMs: timeoutMs(flags, 30 * 60 * 1000),
-    progressStream: flagBool(flags, "quiet") ? null : process.stderr,
-  });
-
-  const durationMs = Date.now() - started;
-  const finishedAt = new Date().toISOString();
-  const text = result.state.text || "";
   const asJson = flagBool(flags, "json");
+  const quiet = flagBool(flags, "quiet");
+  const stallWarnMs = resolveStallWarnMs(flags);
 
   const outputFile = flagString(flags, "output");
   const resolvedOutputFile = outputFile ? path.resolve(cwd, outputFile) : null;
-  if (resolvedOutputFile && text.trim()) {
-    fs.mkdirSync(path.dirname(resolvedOutputFile), { recursive: true });
-    fs.writeFileSync(resolvedOutputFile, text);
-    warn(`output written to ${resolvedOutputFile}`);
-  }
 
-  // Best-effort record so `--resume-last`, `status`, and `result` see foreground runs too.
+  // Register the foreground job at start (best-effort) so live status & RPC steering work.
+  let jobId = null;
+  let logStream = null;
   try {
     const id = newJobId(kind);
     createJob({
       id,
       kind,
       mode: "foreground",
+      runMode: invocation.mode,
       cwd,
       prompt: oneLine(prompt || "", 400),
       model: invocation.model,
       preset: invocation.preset,
       promptFile: invocation.promptFile,
       outputFile: resolvedOutputFile,
-      status: result.code === 0 ? "finished" : result.timedOut ? "timed_out" : "failed",
-      phase: result.timedOut ? "timed out" : result.code === 0 ? "completed" : "pi exited non-zero",
-      exitCode: result.code,
-      sessionId: result.state.sessionId,
-      toolCalls: result.state.toolCalls,
-      usage: result.state.usage,
+      status: "running",
+      phase: "starting",
+      pid: process.pid,
+      childPid: null,
+      controllable: false,
+      stallWarnMs,
+      toolCalls: 0,
+      turns: 0,
       createdAt: startedAt,
       startedAt,
-      finishedAt,
-      stderr: result.stderr ? result.stderr.slice(-4000) : null,
       jobsRoot: jobsRoot(),
     });
-    if (text) fs.writeFileSync(paths(id).output, text);
+    jobId = id;
+    logStream = fs.createWriteStream(paths(id).log, { flags: "a" });
+    logStream.on("error", () => {
+      /* best effort log stream */
+    });
   } catch {
-    /* never fail a foreground run if the job store is unwritable */
+    jobId = null;
+    logStream = null;
+  }
+
+  if (jobId && !quiet && !asJson) {
+    warn(`job ${shortJobId(jobId)} (${invocation.mode})`);
+  }
+
+  const updateSnapshot = createSnapshotUpdater(jobId);
+  const progressStream = quiet ? null : process.stderr;
+  const control = createControlLifecycle(jobId);
+  let detachStdin = () => {};
+
+  const runOptions = {
+    args: invocation.args,
+    cwd,
+    timeoutMs: timeoutMs(flags, 30 * 60 * 1000),
+    stallWarnMs,
+    progressStream,
+    rawStream: logStream,
+    onSpawn: (child) => {
+      if (jobId && child.pid) {
+        try {
+          updateMeta(jobId, { childPid: child.pid });
+        } catch {
+          /* best effort */
+        }
+      }
+    },
+    onEvent: (state, event) => {
+      updateSnapshot(state, event);
+    },
+  };
+
+  let result;
+  try {
+    if (invocation.mode === "rpc") {
+      result = await runPiRpc({
+        ...runOptions,
+        prompt: invocation.prompt,
+        onControlReady: (controller) => {
+          detachStdin = attachStdinControl(controller);
+          control.start(controller);
+        },
+      });
+    } else {
+      result = await runPi(runOptions);
+    }
+  } finally {
+    detachStdin();
+    await control.close();
+    await closeStream(logStream);
+  }
+
+  const durationMs = Date.now() - started;
+  const finishedAt = new Date().toISOString();
+  const text = result.state.text || "";
+  const outcome = terminalOutcome(result);
+
+  if (resolvedOutputFile && text.trim()) {
+    fs.mkdirSync(path.dirname(resolvedOutputFile), { recursive: true });
+    fs.writeFileSync(resolvedOutputFile, text);
+    warn(`output written to ${resolvedOutputFile}`);
+  }
+
+  // Record terminal job state (best-effort).
+  if (jobId) {
+    try {
+      const current = readMeta(jobId);
+      if (!TERMINAL_STATES.includes(current?.status)) {
+        updateMeta(jobId, {
+          status: outcome.status,
+          phase: outcome.phase,
+          phaseDetail: null,
+          activeTool: null,
+          controllable: false,
+          aborted: Boolean(result.aborted),
+          exitCode: result.code,
+          sessionId: result.state.sessionId,
+          toolCalls: result.state.toolCalls,
+          turns: result.state.turns,
+          lastTool: result.state.lastTool,
+          lastEventAt: result.state.lastEventAt,
+          steersSent: result.state.steersSent,
+          followUpsSent: result.state.followUpsSent,
+          usage: result.state.usage,
+          ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
+          finishedAt,
+          stderr: result.stderr ? result.stderr.slice(-4000) : null,
+        });
+      }
+      if (text) fs.writeFileSync(paths(jobId).output, text);
+    } catch {
+      /* never fail a foreground run if the job store is unwritable */
+    }
   }
 
   if (asJson) {
@@ -353,15 +599,22 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
       `${JSON.stringify(
         {
           ok: result.code === 0,
+          jobId,
           kind,
+          runMode: invocation.mode,
           exitCode: result.code,
           timedOut: result.timedOut,
+          aborted: Boolean(result.aborted),
           durationMs,
           sessionId: result.state.sessionId,
           model: invocation.model,
           tools: invocation.preset,
+          turns: result.state.turns,
           toolCalls: result.state.toolCalls,
+          steersSent: result.state.steersSent,
+          followUpsSent: result.state.followUpsSent,
           usage: result.state.usage,
+          ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
           errors: result.state.errors,
           text,
           stderr: result.stderr || null,
@@ -373,15 +626,23 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
   } else {
     if (captureOutput && text.trim()) {
       process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
-    } else if (captureOutput) {
+    } else if (captureOutput && !result.aborted) {
       warn("pi returned no text");
     }
 
     const usage = formatUsage(result.state.usage);
+    const label = result.timedOut
+      ? "timed out"
+      : result.aborted
+        ? "aborted"
+        : result.code === 0
+          ? "done"
+          : `pi exited ${result.code}`;
     const footer = [
-      result.timedOut ? "timed out" : result.code === 0 ? "done" : `pi exited ${result.code}`,
+      label,
       formatDuration(durationMs),
       `${result.state.toolCalls} tool call${result.state.toolCalls === 1 ? "" : "s"}`,
+      result.state.steersSent ? `${result.state.steersSent} steer${result.state.steersSent === 1 ? "" : "s"}` : null,
       usage,
       result.state.sessionId ? `session ${result.state.sessionId.slice(0, 8)}` : null,
     ]
@@ -403,10 +664,13 @@ function launchBackground({ kind, prompt, invocation, flags, cwd }) {
   const id = newJobId(kind);
   const rawOutput = flagString(flags, "output");
   const outputFile = rawOutput ? path.resolve(cwd, rawOutput) : null;
+  const stallWarnMs = resolveStallWarnMs(flags);
 
   createJob({
     id,
     kind,
+    mode: "background",
+    runMode: invocation.mode,
     cwd,
     prompt: oneLine(prompt, 400),
     model: invocation.model,
@@ -414,10 +678,15 @@ function launchBackground({ kind, prompt, invocation, flags, cwd }) {
     promptFile: invocation.promptFile,
     outputFile,
     timeoutMs: timeoutMs(flags, 60 * 60 * 1000),
+    stallWarnMs,
+    controllable: false,
     jobsRoot: jobsRoot(),
   });
-  // The argv is big (it carries the prompt), so it stays out of meta.json.
+  // Keep bulky argv and full RPC prompt outside meta.json.
   writeArgv(id, invocation.args);
+  if (invocation.mode === "rpc") {
+    writePrompt(id, invocation.prompt);
+  }
 
   const child = spawn(process.execPath, [SELF, "__run", id], {
     cwd,
@@ -451,8 +720,12 @@ function launchBackground({ kind, prompt, invocation, flags, cwd }) {
   } else if (failedToLaunch) {
     warn(`failed to start pi ${kind} job ${id}`);
   } else {
-    process.stdout.write(`Started pi ${kind} job ${id}\n`);
+    process.stdout.write(`Started pi ${kind} job ${id} (${invocation.mode})\n`);
     process.stdout.write(`  status:  node "${SELF}" status ${id}\n`);
+    if (invocation.mode === "rpc") {
+      process.stdout.write(`  steer:   node "${SELF}" steer ${id} "<instruction>"\n`);
+      process.stdout.write(`  abort:   node "${SELF}" abort ${id}\n`);
+    }
     process.stdout.write(`  result:  node "${SELF}" result ${id}\n`);
     process.stdout.write(`  cancel:  node "${SELF}" cancel ${id}\n`);
   }
@@ -539,6 +812,10 @@ function cmdReview(kind, rest, flags, cwd) {
   });
 
   const invocation = buildInvocation({ prompt, flags, cwd, forcePreset: "readonly" });
+  if (invocation.error) {
+    warn(invocation.error);
+    return 2;
+  }
   const payload = { kind, prompt, invocation, flags, cwd, captureOutput: true };
 
   return flagBool(flags, "background") ? launchBackground(payload) : runForeground(payload);
@@ -552,6 +829,10 @@ function cmdTask(rest, flags, cwd) {
   }
 
   const invocation = buildInvocation({ prompt, flags, cwd, requireSession: true });
+  if (invocation.error) {
+    warn(invocation.error);
+    return 2;
+  }
   const payload = { kind: "task", prompt, invocation, flags, cwd, captureOutput: true };
 
   return flagBool(flags, "background") ? launchBackground(payload) : runForeground(payload);
@@ -573,6 +854,16 @@ function resolveReference(reference) {
   return { id, error: null };
 }
 
+function formatContextUsage(ctx) {
+  if (!ctx || !Number.isFinite(ctx.contextWindow) || ctx.contextWindow <= 0) return null;
+  const winK = Math.round(ctx.contextWindow / 1000);
+  if (Number.isFinite(ctx.percent)) {
+    const used = Number.isFinite(ctx.tokens) ? `${ctx.tokens} / ` : "";
+    return `${used}${winK}k (${Math.round(ctx.percent)}%)`;
+  }
+  return `${winK}k window`;
+}
+
 function cmdStatus(rest, flags, cwd) {
   const all = flagBool(flags, "all");
   const { id, error } = resolveReference(rest[0]);
@@ -580,6 +871,8 @@ function cmdStatus(rest, flags, cwd) {
     warn(error);
     return 1;
   }
+  const nowMs = Date.now();
+  const explicitStallMs = flagString(flags, "stall-warn") !== null ? resolveStallWarnMs(flags) : undefined;
 
   if (id) {
     const rawMeta = readMeta(id);
@@ -588,28 +881,64 @@ function cmdStatus(rest, flags, cwd) {
       return 1;
     }
     const meta = reconcile(rawMeta);
-    const live = meta.status === "running" || meta.status === "starting" ? liveStats(id) : null;
-    const progress = live?.lastTool || null;
+    const running = meta.status === "running" || meta.status === "starting";
+    const live = running && !meta.lastEventAt ? liveStats(id) : null;
+    const progress = meta.lastTool || live?.lastTool || null;
+    const toolCalls = Math.max(Number(meta.toolCalls || 0), Number(live?.toolCalls || 0));
+    const controllable = running && hasActiveControl(id);
+    const stall = assessStall(meta, { nowMs, thresholdMs: explicitStallMs });
+    const phaseLabel = formatPhase(meta, nowMs);
+
     if (flagBool(flags, "json")) {
       process.stdout.write(
-        `${JSON.stringify({ ...publicMeta(meta), lastTool: progress, logPath: paths(id).log }, null, 2)}\n`,
+        `${JSON.stringify(
+          {
+            ...publicMeta(meta),
+            toolCalls,
+            lastTool: progress,
+            controllable,
+            silentMs: stall.silentMs,
+            activeToolMs: stall.activeToolMs,
+            stalled: stall.stalled,
+            stallWarning: stall.warning,
+            logPath: paths(id).log,
+          },
+          null,
+          2,
+        )}\n`,
       );
       return 0;
     }
     const lines = [
       `job:      ${meta.id}`,
-      `kind:     ${meta.kind}`,
-      `status:   ${meta.status}${meta.phase ? ` (${meta.phase})` : ""}`,
+      `kind:     ${meta.kind}${meta.mode ? ` (${meta.mode}${meta.runMode ? ` \u00b7 ${meta.runMode}` : ""})` : ""}`,
+      `status:   ${meta.status}${phaseLabel ? ` (${phaseLabel})` : ""}`,
       `cwd:      ${meta.cwd}`,
       `model:    ${meta.model || "default"} \u00b7 tools: ${meta.preset || "default"}`,
       `elapsed:  ${elapsedOf(meta)}`,
-      `calls:    ${live ? live.toolCalls : meta.toolCalls ?? 0}`,
+      `calls:    ${toolCalls}${meta.turns ? ` \u00b7 turns: ${meta.turns}` : ""}`,
     ];
+    if (running) {
+      const age = formatAge(meta.lastEventAt || meta.startedAt || meta.createdAt, nowMs);
+      if (age) lines.push(`activity: last event ${age}${meta.lastEventType ? ` (${meta.lastEventType})` : ""}`);
+      if (controllable) lines.push("control:  RPC active (steer / follow-up / abort available)");
+    }
+    if (meta.steersSent || meta.followUpsSent) {
+      const parts = [];
+      if (meta.steersSent) parts.push(`${meta.steersSent} steer${meta.steersSent === 1 ? "" : "s"}`);
+      if (meta.followUpsSent) parts.push(`${meta.followUpsSent} follow-up${meta.followUpsSent === 1 ? "" : "s"}`);
+      lines.push(`interven: ${parts.join(", ")}`);
+    }
+    if (stall.stalled && stall.warning) {
+      lines.push(`warning:  POSSIBLE STALL \u2014 ${stall.warning}`);
+    }
     if (progress) lines.push(`last:     ${progress}`);
     if (meta.sessionId) lines.push(`session:  ${meta.sessionId}`);
     if (meta.exitCode !== null && meta.exitCode !== undefined) lines.push(`exit:     ${meta.exitCode}`);
     const usage = formatUsage(meta.usage);
     if (usage) lines.push(`usage:    ${usage}`);
+    const ctx = formatContextUsage(meta.contextUsage);
+    if (ctx) lines.push(`context:  ${ctx}`);
     if (meta.outputFile) lines.push(`output:   ${meta.outputFile}`);
     lines.push(`log:      ${paths(meta.id).log}`);
     process.stdout.write(`${lines.join("\n")}\n`);
@@ -618,7 +947,18 @@ function cmdStatus(rest, flags, cwd) {
 
   const jobs = listJobs({ cwd, all });
   if (flagBool(flags, "json")) {
-    process.stdout.write(`${JSON.stringify(jobs.map(publicMeta), null, 2)}\n`);
+    const enriched = jobs.map((job) => {
+      const running = job.status === "running" || job.status === "starting";
+      const stall = assessStall(job, { nowMs, thresholdMs: explicitStallMs });
+      return {
+        ...publicMeta(job),
+        controllable: running && hasActiveControl(job.id),
+        silentMs: stall.silentMs,
+        stalled: stall.stalled,
+        stallWarning: stall.warning,
+      };
+    });
+    process.stdout.write(`${JSON.stringify(enriched, null, 2)}\n`);
     return 0;
   }
   if (jobs.length === 0) {
@@ -628,19 +968,25 @@ function cmdStatus(rest, flags, cwd) {
 
   const rows = jobs.map((job) => {
     const running = job.status === "running" || job.status === "starting";
-    const live = running ? liveStats(job.id) : null;
+    const live = running && !job.lastEventAt ? liveStats(job.id) : null;
+    const stall = assessStall(job, { nowMs, thresholdMs: explicitStallMs });
+    const toolCalls = Math.max(Number(job.toolCalls || 0), Number(live?.toolCalls || 0));
+    const statusCell = running && stall.stalled ? "running (stalled?)" : job.status;
+    const activityCell = running
+      ? oneLine(formatPhase(job, nowMs) || live?.lastTool || "-", 36)
+      : oneLine(job.lastTool || "-", 36);
     return [
       shortJobId(job.id),
       job.kind,
-      job.status,
+      statusCell,
       elapsedOf(job),
-      String(live ? live.toolCalls : job.toolCalls ?? 0),
-      live?.lastTool || "-",
-      oneLine(job.prompt || "", 48),
+      String(toolCalls),
+      activityCell,
+      oneLine(job.prompt || "", 44),
     ];
   });
   process.stdout.write(
-    `${table(["job", "kind", "status", "elapsed", "tools", "last", "prompt"], rows)}\n`,
+    `${table(["job", "kind", "status", "elapsed", "tools", "phase/last", "prompt"], rows)}\n`,
   );
   return 0;
 }
@@ -719,13 +1065,165 @@ function cmdCancel(rest, cwd) {
   if (meta.childPid && meta.childPid !== meta.pid) {
     killTree(meta.childPid);
   }
+  removeControlFile(meta.id);
   updateMeta(meta.id, {
     status: "cancelled",
     phase: "stopped by user",
-    toolCalls: live.toolCalls,
+    phaseDetail: null,
+    activeTool: null,
+    controllable: false,
+    toolCalls: Math.max(Number(meta.toolCalls || 0), live.toolCalls),
     finishedAt: new Date().toISOString(),
   });
   process.stdout.write(`Cancelled ${meta.id}\n`);
+  return 0;
+}
+
+const MAX_STDIN_CONTROL_BYTES = 1024 * 1024; // 1 MiB
+
+/**
+ * Read UTF-8 text from piped stdin (used by `--stdin` on `steer` / `follow-up`).
+ * Fails fast on an interactive TTY instead of hanging waiting for EOF.
+ */
+function readStdinText() {
+  if (process.stdin.isTTY) {
+    return Promise.resolve({
+      text: "",
+      error: "--stdin requires piped or redirected input (stdin is an interactive TTY)",
+    });
+  }
+  return new Promise((resolve) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    process.stdin.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      totalBytes += buf.length;
+      if (totalBytes > MAX_STDIN_CONTROL_BYTES) {
+        process.stdin.pause();
+        done({ text: "", error: `stdin message exceeds ${MAX_STDIN_CONTROL_BYTES}-byte limit` });
+        return;
+      }
+      chunks.push(buf);
+    });
+    process.stdin.on("end", () => done({ text: Buffer.concat(chunks).toString("utf8"), error: null }));
+    process.stdin.on("error", (err) => done({ text: "", error: `failed to read stdin: ${err.message}` }));
+  });
+}
+
+const JOB_ID_PREFIX_RE = /^(?:task|review|adversarial-review)-\d{4}-/;
+
+/**
+ * Resolve target running job and optional message for `steer`, `follow-up`, and `abort`.
+ */
+async function resolveControlTarget(rest, flags, cwd, { needsMessage = false } = {}) {
+  const explicitJob = flagString(flags, "job");
+  let id = null;
+  let messageTokens = rest;
+
+  if (explicitJob) {
+    const resolved = resolveReference(explicitJob);
+    if (resolved.error) return { error: resolved.error };
+    id = resolved.id;
+  } else if (!needsMessage) {
+    const resolved = resolveReference(rest[0]);
+    if (resolved.error) return { error: resolved.error };
+    id = resolved.id;
+    messageTokens = rest.slice(1);
+  } else if (flagBool(flags, "stdin")) {
+    if (rest[0]) {
+      const resolved = resolveReference(rest[0]);
+      if (resolved.error) return { error: resolved.error };
+      id = resolved.id;
+    }
+    messageTokens = [];
+  } else if (rest.length >= 2) {
+    const matched = resolveJobId(rest[0]);
+    if (matched) {
+      id = matched;
+      messageTokens = rest.slice(1);
+    } else if (JOB_ID_PREFIX_RE.test(rest[0])) {
+      return { error: `no job matches "${rest[0]}" (try \`status --all\`)` };
+    }
+  }
+
+  let message = "";
+  if (needsMessage) {
+    if (flagBool(flags, "stdin")) {
+      const stdinResult = await readStdinText();
+      if (stdinResult.error) return { error: stdinResult.error };
+      message = stdinResult.text.trim();
+    } else {
+      message = messageTokens.join(" ").trim();
+    }
+    if (!message) {
+      return { error: "message cannot be empty (pass text as argument or via --stdin)" };
+    }
+  }
+
+  const rawMeta = id ? readMeta(id) : newestJob({ cwd, status: ["running", "starting"] });
+  const meta = rawMeta ? reconcile(rawMeta) : null;
+  if (!meta) {
+    return { error: id ? `job ${id} not found` : "no running pi job in this directory (pass a job id or --job <id>)" };
+  }
+  if (meta.status !== "running" && meta.status !== "starting") {
+    return { error: `job ${meta.id} is already ${meta.status} and cannot receive live control commands` };
+  }
+
+  return { meta, message, error: null };
+}
+
+async function cmdControlMessage(action, rest, flags, cwd) {
+  const label = action === "follow_up" ? "follow-up" : action;
+  const target = await resolveControlTarget(rest, flags, cwd, { needsMessage: true });
+  if (target.error) {
+    warn(target.error);
+    return 1;
+  }
+
+  const res = await sendControl(target.meta.id, { action, message: target.message });
+  if (flagBool(flags, "json")) {
+    process.stdout.write(`${JSON.stringify({ jobId: target.meta.id, action, ...res }, null, 2)}\n`);
+    return res.ok ? 0 : 1;
+  }
+  if (!res.ok) {
+    warn(`${label} failed for ${target.meta.id}: ${res.error || "unknown error"}`);
+    return 1;
+  }
+  const disposition = res.data?.disposition ? ` (${res.data.disposition})` : "";
+  process.stdout.write(`Sent ${label} to ${shortJobId(target.meta.id)}${disposition}\n`);
+  return 0;
+}
+
+async function cmdAbort(rest, flags, cwd) {
+  const target = await resolveControlTarget(rest, flags, cwd, { needsMessage: false });
+  if (target.error) {
+    warn(target.error);
+    return 1;
+  }
+
+  const bashOnly = flagBool(flags, "bash");
+  const clearQueue = !flagBool(flags, "keep-queue");
+  const res = await sendControl(target.meta.id, { action: "abort", bashOnly, clearQueue });
+
+  if (flagBool(flags, "json")) {
+    process.stdout.write(`${JSON.stringify({ jobId: target.meta.id, action: bashOnly ? "abort_bash" : "abort", ...res }, null, 2)}\n`);
+    return res.ok ? 0 : 1;
+  }
+  if (!res.ok) {
+    warn(`abort failed for ${target.meta.id}: ${res.error || "unknown error"}`);
+    return 1;
+  }
+  if (bashOnly) {
+    process.stdout.write(`Aborted active bash command in ${shortJobId(target.meta.id)}\n`);
+  } else {
+    process.stdout.write(`Aborted ${shortJobId(target.meta.id)} (session preserved)\n`);
+  }
   return 0;
 }
 
@@ -741,7 +1239,8 @@ function cmdLog(rest, flags, cwd) {
     return 1;
   }
   const tail = Number(flagString(flags, "tail") || 40);
-  const content = tailLog(id, Number.isFinite(tail) && tail > 0 ? tail : 40);
+  const count = Number.isFinite(tail) && tail > 0 ? tail : 40;
+  const content = flagBool(flags, "summary") ? formatLogSummary(readRawLog(id), count) : tailLog(id, count);
   process.stdout.write(content ? `${content}\n` : `Job ${id} has no log yet.\n`);
   return 0;
 }
@@ -780,10 +1279,32 @@ async function runJob(id) {
 
   const target = paths(id);
   const logStream = fs.createWriteStream(target.log, { flags: "a" });
-  updateMeta(id, { status: "running", phase: "running", pid: process.pid, startedAt: new Date().toISOString() });
+  updateMeta(id, { status: "running", phase: "starting", pid: process.pid, startedAt: new Date().toISOString() });
 
   // `args` lives in argv.json (older jobs still carry it inside meta).
   const args = readArgv(id) ?? meta.args ?? [];
+  const runMode = meta.runMode === "rpc" ? "rpc" : "json";
+  let rpcPrompt = null;
+  if (runMode === "rpc") {
+    rpcPrompt = readPrompt(id);
+    if (rpcPrompt === null) {
+      await closeStream(logStream);
+      removeControlFile(id);
+      updateMeta(id, {
+        status: "failed",
+        phase: "prompt file missing",
+        phaseDetail: null,
+        activeTool: null,
+        controllable: false,
+        exitCode: 1,
+        finishedAt: new Date().toISOString(),
+        stderr: `missing prompt.txt for RPC job ${id}; refusing to run with truncated metadata summary`,
+      });
+      return 1;
+    }
+  }
+  const updateSnapshot = createSnapshotUpdater(id);
+  const control = createControlLifecycle(id);
   let childPid = null;
   let cancelEscalation = null;
   let terminatedBySignal = false;
@@ -798,21 +1319,38 @@ async function runJob(id) {
   process.once("SIGTERM", onSignal);
   process.once("SIGINT", onSignal);
 
+  const runOptions = {
+    args,
+    cwd: meta.cwd,
+    timeoutMs: meta.timeoutMs ?? 0,
+    stallWarnMs: Number.isFinite(meta.stallWarnMs) ? meta.stallWarnMs : defaultStallWarnMs(),
+    rawStream: logStream,
+    onSpawn: (child) => {
+      childPid = child.pid ?? null;
+      if (childPid) updateMeta(id, { childPid });
+    },
+    onEvent: (state, event) => {
+      updateSnapshot(state, event);
+    },
+  };
+
   try {
-    const result = await runPi({
-      args,
-      cwd: meta.cwd,
-      timeoutMs: meta.timeoutMs ?? 0,
-      rawStream: logStream,
-      onSpawn: (child) => {
-        childPid = child.pid ?? null;
-        if (childPid) updateMeta(id, { childPid });
-      },
-    });
+    const result =
+      runMode === "rpc"
+        ? await runPiRpc({
+            ...runOptions,
+            prompt: rpcPrompt,
+            onControlReady: (controller) => {
+              control.start(controller);
+            },
+          })
+        : await runPi(runOptions);
+
     if (cancelEscalation) {
       cancelEscalation();
       cancelEscalation = null;
     }
+    await control.close();
 
     await closeStream(logStream);
     const text = result.state.text || "";
@@ -831,22 +1369,42 @@ async function runJob(id) {
       updateMeta(id, {
         status: "cancelled",
         phase: "stopped by user",
+        phaseDetail: null,
+        activeTool: null,
+        controllable: false,
         exitCode: result.code,
         sessionId: result.state.sessionId,
         toolCalls: result.state.toolCalls,
+        turns: result.state.turns,
+        lastTool: result.state.lastTool,
+        lastEventAt: result.state.lastEventAt,
+        steersSent: result.state.steersSent,
+        followUpsSent: result.state.followUpsSent,
         usage: result.state.usage,
+        ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
         finishedAt: new Date().toISOString(),
       });
       return result.code;
     }
 
+    const outcome = terminalOutcome(result);
     updateMeta(id, {
-      status: result.code === 0 ? "finished" : result.timedOut ? "timed_out" : "failed",
-      phase: result.timedOut ? "timed out" : result.code === 0 ? "completed" : "pi exited non-zero",
+      status: outcome.status,
+      phase: outcome.phase,
+      phaseDetail: null,
+      activeTool: null,
+      controllable: false,
+      aborted: Boolean(result.aborted),
       exitCode: result.code,
       sessionId: result.state.sessionId,
       toolCalls: result.state.toolCalls,
+      turns: result.state.turns,
+      lastTool: result.state.lastTool,
+      lastEventAt: result.state.lastEventAt,
+      steersSent: result.state.steersSent,
+      followUpsSent: result.state.followUpsSent,
       usage: result.state.usage,
+      ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
       finishedAt: new Date().toISOString(),
       stderr: result.stderr ? result.stderr.slice(-4000) : null,
     });
@@ -859,6 +1417,9 @@ async function runJob(id) {
       updateMeta(id, {
         status: "failed",
         phase: "runner error",
+        phaseDetail: null,
+        activeTool: null,
+        controllable: false,
         exitCode: 1,
         finishedAt: new Date().toISOString(),
         stderr: String(error?.stack || error?.message || error).slice(-4000),
@@ -866,6 +1427,7 @@ async function runJob(id) {
     }
     return 1;
   } finally {
+    await control.close();
     if (cancelEscalation) {
       cancelEscalation();
       cancelEscalation = null;
@@ -887,22 +1449,32 @@ Usage:
   node pi-runner.mjs <command> [options] [prompt...]
 
 Commands:
-  setup [--json]                     Check pi install, auth, git and job storage
-  review [focus] [--base <ref>]      Read-only review of git changes
-  adversarial-review [focus]         Same, but challenges the design itself
-  task "<prompt>"                    Delegate a coding/research task to pi
-  status [job-id] [--all] [--json]   List jobs or show one job in detail
-  result [job-id] [--json]           Print a finished job's output
-  cancel [job-id]                    Kill a running job
-  log [job-id] [--tail <n>]          Tail a job's raw event log
-  prune [--days <n>]                 Delete old finished jobs and temp prompts
-  help                               Show this help text
+  setup [--json]                         Check pi install, auth, git and job storage
+  review [focus] [--base <ref>]          Read-only review of git changes
+  adversarial-review [focus]             Same, but challenges the design itself
+  task "<prompt>"                        Delegate a coding/research task to pi
+  steer [job-id] "<instruction>"         Inject a mid-run steering instruction into a running RPC job
+  follow-up [job-id] "<instruction>"     Queue a follow-up instruction after the current run settles
+  abort [job-id] [--bash]                Gracefully abort a running RPC job (or only its active bash tool)
+  status [job-id] [--all] [--json]       List jobs or show live phase, cost, and stall warnings
+  result [job-id] [--json]               Print a finished job's output
+  cancel [job-id]                        Force-kill a running job and its process tree
+  log [job-id] [--tail <n>] [--summary]  Tail a job's raw NDJSON log or readable summary
+  prune [--days <n>]                     Delete old finished jobs and temp prompts
+  help                                   Show this help text
 
 Options:
   --write            Let pi edit files (tools: read,grep,find,ls,edit,write)
   --shell            Also allow command execution (adds bash,powershell)
   --tools <list>     Explicit tool allowlist, overrides --write/--shell
+  --mode <rpc|json>  Pi protocol mode (default: rpc; json for one-shot batch mode)
   --background       Detach as a background job and return its id
+  --job <id>         Explicit target job id for steer / follow-up / abort
+  --stdin            Read steer / follow-up message text from stdin
+  --bash             With abort: interrupt only the active bash command, keep the turn alive
+  --keep-queue       With abort: keep queued steer / follow-up messages
+  --summary          With log: render a compact human-readable timeline instead of raw NDJSON
+  --stall-warn <sec> Warn when no new events arrive for n seconds (0 disables; default 300)
   --base <ref>       Review everything the worktree has beyond <ref>
   --focus <text>     Extra review focus (same as a trailing focus argument)
   --resume-last      Continue the newest pi session in this directory
@@ -914,7 +1486,7 @@ Options:
   --lean             Skip extensions, MCP servers, skills and prompt templates
   --no-project-trust Ignore project-local files (pi's --no-approve)
   --output <file>    Also write the result text to a file (works with --background)
-  --json             Machine-readable output (setup, status, result, review, task)
+  --json             Machine-readable output (setup, status, result, review, task, steer, follow-up, abort)
   --quiet            Suppress per-tool progress on stderr
   -h, --help         Show this help text
   -v, --version      Print runner version
@@ -926,9 +1498,11 @@ Options:
 Environment:
   PI_BIN                     Path to the pi binary if it is not on PATH
   PI_SUBAGENT_MODEL          Default model for delegated runs
+  PI_SUBAGENT_MODE           Default protocol mode: rpc (default) or json
+  PI_SUBAGENT_STALL_SEC      Silence threshold in seconds before stall warnings (default: 300; 0 disables)
   PI_SUBAGENT_JOBS           Override the job store directory
   PI_SUBAGENT_PROMPTS        Override where oversized prompts are materialised
-  PI_SUBAGENT_MAX_ARG_BYTES  Override the argv byte budget for prompt materialisation
+  PI_SUBAGENT_MAX_ARG_BYTES  Override the argv byte budget for prompt materialisation (json mode)
   PI_CODING_AGENT_DIR        Pi config dir (default: ~/.pi/agent)
 
 Examples:
@@ -936,6 +1510,9 @@ Examples:
   node pi-runner.mjs review --base main
   node pi-runner.mjs task "fix the failing test in tests/auth.test.js" --write
   node pi-runner.mjs task "refactor the parser" --write --shell --background
+  node pi-runner.mjs steer "keep the public API intact and only fix the edge case"
+  node pi-runner.mjs abort --bash
+  node pi-runner.mjs log --summary
 `,
   );
 }
@@ -980,6 +1557,12 @@ async function main(argv) {
       return cmdReview("adversarial-review", rest, flags, cwd);
     case "task":
       return cmdTask(rest, flags, cwd);
+    case "steer":
+      return cmdControlMessage("steer", rest, flags, cwd);
+    case "follow-up":
+      return cmdControlMessage("follow_up", rest, flags, cwd);
+    case "abort":
+      return cmdAbort(rest, flags, cwd);
     case "status":
       return cmdStatus(rest, flags, cwd);
     case "result":

@@ -1,24 +1,38 @@
-// On-disk background job store.
+// On-disk job store (shared by foreground and background runs).
 //
 // Every job is a directory:
-//   <root>/<job-id>/meta.json    metadata and live status
-//   <root>/<job-id>/argv.json    exact pi argv (kept out of meta.json)
-//   <root>/<job-id>/pi.log       raw NDJSON event stream from `pi --mode json`
-//   <root>/<job-id>/output.txt   final assistant text
+//   <root>/<job-id>/meta.json     metadata and live status snapshot
+//   <root>/<job-id>/argv.json     exact pi argv for background runs (kept out of meta.json)
+//   <root>/<job-id>/prompt.txt    full prompt for background RPC runs
+//   <root>/<job-id>/control.json  ephemeral loopback RPC control endpoint (removed on exit)
+//   <root>/<job-id>/pi.log        raw JSONL event stream from `pi --mode rpc` or `--mode json`
+//   <root>/<job-id>/output.txt    final assistant text
 //
-// The store lives outside the workspace so `status` / `result` / `cancel` work
-// across processes, terminal restarts, and Antigravity sessions.
+// The store lives outside the workspace so `status` / `steer` / `abort` /
+// `result` / `cancel` work across processes, terminal restarts, and sessions.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pidAlive } from "./proc.mjs";
+import { evaluateStall, pidAlive } from "./proc.mjs";
 
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 /** Grace window before a non-terminal job with no pid is reconciled as failed. */
 export const STALE_NO_PID_MS = 60 * 1000;
+
+/** Default silence window before surfacing a stall warning (5 minutes). */
+export const DEFAULT_STALL_WARN_MS = 5 * 60 * 1000;
+
+/** Resolve the stall-warning threshold in ms (0 disables). */
+export function defaultStallWarnMs() {
+  const raw = (process.env.PI_SUBAGENT_STALL_SEC ?? "").trim();
+  if (!raw) return DEFAULT_STALL_WARN_MS;
+  const sec = Number(raw);
+  if (!Number.isFinite(sec) || sec < 0) return DEFAULT_STALL_WARN_MS;
+  return sec === 0 ? 0 : Math.floor(sec * 1000);
+}
 
 /**
  * Validate that a job id is a safe single path segment (prevents path traversal).
@@ -55,7 +69,48 @@ export function paths(id) {
     log: path.join(dir, "pi.log"),
     output: path.join(dir, "output.txt"),
     argv: path.join(dir, "argv.json"),
+    prompt: path.join(dir, "prompt.txt"),
+    control: path.join(dir, "control.json"),
   };
+}
+
+/** Store the full prompt for a background RPC job beside meta.json. */
+export function writePrompt(id, prompt) {
+  const target = paths(id);
+  fs.mkdirSync(target.dir, { recursive: true });
+  fs.writeFileSync(target.prompt, String(prompt ?? ""));
+  return target.prompt;
+}
+
+/** Read a background RPC job's full prompt, or null. */
+export function readPrompt(id) {
+  if (!isSafeJobId(id)) return null;
+  try {
+    return fs.readFileSync(paths(id).prompt, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** Check whether a job has an active local RPC control endpoint. */
+export function hasActiveControl(id) {
+  if (!isSafeJobId(id)) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(paths(id).control, "utf8"));
+    return Boolean(data && Number.isInteger(data.port) && data.port > 0 && typeof data.token === "string" && pidAlive(data.pid));
+  } catch {
+    return false;
+  }
+}
+
+/** Best-effort removal of a job's control endpoint file. */
+export function removeControlFile(id) {
+  if (!isSafeJobId(id)) return;
+  try {
+    fs.rmSync(paths(id).control, { force: true });
+  } catch {
+    /* already removed */
+  }
 }
 
 /**
@@ -219,6 +274,8 @@ export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
       meta.status = "failed";
       meta.phase = "process exited without reporting completion";
       meta.finishedAt = meta.finishedAt || new Date().toISOString();
+      meta.controllable = false;
+      removeControlFile(meta.id);
       writeMeta(meta);
     }
     return meta;
@@ -229,9 +286,39 @@ export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
     meta.status = "failed";
     meta.phase = "failed before process started";
     meta.finishedAt = meta.finishedAt || new Date().toISOString();
+    meta.controllable = false;
+    removeControlFile(meta.id);
     writeMeta(meta);
   }
   return meta;
+}
+
+/**
+ * Evaluate whether a running job has gone silent long enough to warrant a stall warning.
+ *
+ * Pure and deterministic so tests can pass synthetic timestamps.
+ * @param {object | null} meta
+ * @param {{ nowMs?: number, thresholdMs?: number }} [o]
+ * @returns {{ silentMs: number | null, activeToolMs: number | null, stalled: boolean, thresholdMs: number, warning: string | null }}
+ */
+export function assessStall(meta, { nowMs = Date.now(), thresholdMs } = {}) {
+  const effectiveBase =
+    thresholdMs !== undefined
+      ? thresholdMs
+      : Number.isFinite(meta?.stallWarnMs)
+        ? meta.stallWarnMs
+        : defaultStallWarnMs();
+  return evaluateStall(meta, { nowMs, thresholdMs: effectiveBase });
+}
+
+/** Read the full raw NDJSON log of a job, or empty string. */
+export function readRawLog(id) {
+  if (!isSafeJobId(id)) return "";
+  try {
+    return fs.readFileSync(paths(id).log, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 /**

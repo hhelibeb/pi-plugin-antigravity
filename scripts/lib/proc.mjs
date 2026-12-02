@@ -1,13 +1,14 @@
 // Resolve and invoke the Pi coding agent CLI.
 //
 // Host-agnostic on purpose: this module knows nothing about Antigravity. It
-// only needs to find a `pi` binary and stream its `--mode json` event output,
-// so the same runtime works from `agy`, from a plain terminal, or from CI.
+// only needs to find a `pi` binary and drive its `--mode rpc` / `--mode json`
+// JSONL streams, so the same runtime works from `agy`, a plain terminal, or CI.
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { formatDuration, oneLine } from "./output.mjs";
 
 /**
  * Conservative ceiling for a single argv entry.
@@ -282,11 +283,14 @@ export function resolveDefaultModel() {
 /**
  * Build the `pi` argv for one delegated run.
  *
- * The prompt always goes last after `--` so a prompt that starts with a dash
- * is never parsed as a flag.
+ * In `json` mode (default), the prompt goes last after `--` so a prompt that
+ * starts with a dash is never parsed as a flag. In `rpc` mode, prompts travel
+ * over stdin as JSONL `prompt` commands, avoiding OS argv length limits and
+ * enabling mid-run `steer` / `follow_up` / `abort`.
  *
  * @param {object} o
- * @param {string} o.prompt
+ * @param {string} [o.prompt]
+ * @param {"json" | "rpc"} [o.mode]
  * @param {string} [o.model]
  * @param {string} [o.thinking]
  * @param {string} [o.preset]
@@ -297,7 +301,8 @@ export function resolveDefaultModel() {
  * @returns {string[]}
  */
 export function buildPiArgs(o) {
-  const args = ["--mode", "json", "-p"];
+  const mode = o.mode === "rpc" ? "rpc" : "json";
+  const args = mode === "rpc" ? ["--mode", "rpc"] : ["--mode", "json", "-p"];
 
   args.push(...toolArgs({ preset: o.preset, tools: o.tools }));
 
@@ -308,12 +313,14 @@ export function buildPiArgs(o) {
   if (o.projectTrust === true) args.push("--approve");
   if (o.projectTrust === false) args.push("--no-approve");
 
-  args.push("--", o.prompt);
+  if (mode !== "rpc") {
+    args.push("--", o.prompt);
+  }
   return args;
 }
 
 /**
- * Parse one NDJSON line from `pi --mode json`.
+ * Parse one JSONL event/response line from `pi --mode rpc` or `pi --mode json`.
  * @param {string} line
  * @returns {object | null}
  */
@@ -354,16 +361,92 @@ export function summarizeToolCall(toolName, args) {
   return `${toolName}(${flat.length > 72 ? flat.slice(0, 69) + "..." : flat})`;
 }
 
+/** Usage object shape shared across state snapshots and persisted job records. */
+function emptyUsage() {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, cost: 0 };
+}
+
+/** Normalize a provider usage payload into our 7-field numeric shape. */
+function parseUsageRecord(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const cost = raw.cost;
+  const totalCost = typeof cost === "number" ? cost : Number(cost?.total || 0);
+  return {
+    input: Number(raw.input || 0),
+    output: Number(raw.output || 0),
+    cacheRead: Number(raw.cacheRead || 0),
+    cacheWrite: Number(raw.cacheWrite || 0),
+    reasoning: Number(raw.reasoning || 0),
+    totalTokens: Number(raw.totalTokens || 0),
+    cost: Number.isFinite(totalCost) ? totalCost : 0,
+  };
+}
+
+/** Add a normalized usage record into a mutable accumulator. */
+function addUsage(target, raw) {
+  const parsed = parseUsageRecord(raw);
+  if (!parsed) return;
+  for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens", "cost"]) {
+    target[key] += parsed[key];
+  }
+}
+
+/** Return committed usage plus any in-flight streaming turn usage. */
+export function effectiveUsage(state) {
+  const base = { ...(state?.usage || emptyUsage()) };
+  if (state?.currentTurnUsage) {
+    addUsage(base, state.currentTurnUsage);
+  }
+  return base;
+}
+
 /** Mutable per-run accumulator fed by the event stream. */
 export function createRunState() {
   return {
     sessionId: null,
     text: "",
     toolCalls: 0,
+    turns: 0,
+    phase: "starting",
+    phaseDetail: null,
+    activeTool: null,
     lastTool: null,
+    lastEventAt: null,
+    lastEventType: null,
+    retry: null,
+    pendingSteers: [],
+    pendingFollowUps: [],
+    steersSent: 0,
+    followUpsSent: 0,
+    aborted: false,
+    settled: false,
+    contextUsage: null,
     errors: [],
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, cost: 0 },
+    usage: emptyUsage(),
+    currentTurnUsage: null,
   };
+}
+
+const HIGH_SIGNAL_EVENTS = new Set([
+  "session",
+  "agent_start",
+  "turn_start",
+  "tool_execution_start",
+  "tool_execution_end",
+  "turn_end",
+  "compaction_start",
+  "compaction_end",
+  "auto_retry_start",
+  "auto_retry_end",
+  "queue_update",
+  "agent_end",
+  "agent_settled",
+  "error",
+]);
+
+/** Whether an event represents an immediate state transition worth flushing now. */
+export function isHighSignalEvent(event) {
+  return Boolean(event && HIGH_SIGNAL_EVENTS.has(event.type));
 }
 
 /**
@@ -371,44 +454,156 @@ export function createRunState() {
  * worth surfacing to the caller, otherwise null.
  * @param {ReturnType<typeof createRunState>} state
  * @param {object} event
+ * @param {number} [nowMs]
  * @returns {string | null}
  */
-export function applyEvent(state, event) {
+export function applyEvent(state, event, nowMs = Date.now()) {
+  if (!event || typeof event.type !== "string") return null;
+
+  // Extension status ticks are UI noise, not model/tool progress.
+  if (event.type !== "extension_ui_request") {
+    state.lastEventAt = new Date(nowMs).toISOString();
+    state.lastEventType = event.type;
+  }
+
   switch (event.type) {
     case "session":
       if (typeof event.id === "string") state.sessionId = event.id;
       return null;
 
+    case "agent_start":
+      state.settled = false;
+      state.phase = "thinking";
+      state.phaseDetail = null;
+      return null;
+
+    case "turn_start":
+      state.turns += 1;
+      state.phase = "thinking";
+      state.phaseDetail = null;
+      state.currentTurnUsage = null;
+      return null;
+
+    case "message_start":
+      if (event.message?.role === "assistant" && state.phase !== "tool") {
+        state.phase = "thinking";
+      }
+      return null;
+
+    case "message_update": {
+      if (event.usage) {
+        const parsed = parseUsageRecord(event.usage);
+        if (parsed && (parsed.totalTokens > 0 || parsed.cost > 0)) {
+          state.currentTurnUsage = parsed;
+        }
+      }
+      const subType = event.assistantMessageEvent?.type;
+      if (subType === "thinking_start" || subType === "thinking_delta") {
+        state.phase = "thinking";
+        state.phaseDetail = null;
+      } else if (subType === "text_start" || subType === "text_delta") {
+        state.phase = "streaming";
+        state.phaseDetail = null;
+      } else if (subType === "toolcall_start") {
+        state.phase = "tool";
+        state.phaseDetail = event.assistantMessageEvent.toolName || null;
+      }
+      return null;
+    }
+
     case "tool_execution_start": {
       state.toolCalls += 1;
       const summary = summarizeToolCall(event.toolName, event.args);
       state.lastTool = summary;
+      state.phase = "tool";
+      state.phaseDetail = summary;
+      state.activeTool = {
+        id: typeof event.toolCallId === "string" ? event.toolCallId : null,
+        name: typeof event.toolName === "string" && event.toolName ? event.toolName : "tool",
+        summary,
+        startedAt: new Date(nowMs).toISOString(),
+      };
       return `\u2192 ${summary}`;
     }
 
+    case "tool_execution_update":
+      state.phase = "tool";
+      return null;
+
     case "tool_execution_end": {
       if (event.isError) state.errors.push(`${event.toolName || "tool"} failed`);
+      if (
+        state.activeTool &&
+        (!event.toolCallId || !state.activeTool.id || state.activeTool.id === event.toolCallId)
+      ) {
+        state.activeTool = null;
+      }
+      if (state.phase === "tool") {
+        state.phase = "thinking";
+        state.phaseDetail = null;
+      }
       return null;
     }
 
     case "turn_end": {
       const message = event.message;
+      state.activeTool = null;
+      state.currentTurnUsage = null;
       if (message?.role === "assistant") {
         const text = textOf(message);
         if (text.trim()) state.text = text;
-        if (message.usage) {
-          for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"]) {
-            state.usage[key] += Number(message.usage[key] || 0);
-          }
-          const cost = message.usage.cost;
-          const total = typeof cost === "number" ? cost : Number(cost?.total || 0);
-          state.usage.cost += Number.isFinite(total) ? total : 0;
-        }
+        if (message.usage) addUsage(state.usage, message.usage);
+      }
+      if (state.phase === "tool" || state.phase === "streaming") {
+        state.phase = "thinking";
+        state.phaseDetail = null;
       }
       return null;
     }
 
+    case "compaction_start": {
+      state.phase = "compacting";
+      state.phaseDetail = typeof event.reason === "string" ? event.reason : null;
+      return `\u27f3 compacting context${state.phaseDetail ? ` (${state.phaseDetail})` : ""}`;
+    }
+
+    case "compaction_end": {
+      if (event.result?.usage) addUsage(state.usage, event.result.usage);
+      if (event.errorMessage) state.errors.push(`compaction failed: ${event.errorMessage}`);
+      state.phase = "thinking";
+      state.phaseDetail = null;
+      return null;
+    }
+
+    case "auto_retry_start": {
+      const attempt = Number(event.attempt || 1);
+      const maxAttempts = Number.isFinite(Number(event.maxAttempts)) ? Number(event.maxAttempts) : null;
+      const delayMs = Number.isFinite(Number(event.delayMs)) ? Number(event.delayMs) : null;
+      const error = typeof event.errorMessage === "string" ? event.errorMessage : null;
+      state.retry = { attempt, maxAttempts, delayMs, error };
+      state.phase = "retrying";
+      const ratio = `${attempt}${maxAttempts ? `/${maxAttempts}` : ""}`;
+      state.phaseDetail = error ? `attempt ${ratio}: ${oneLine(error, 60)}` : `attempt ${ratio}`;
+      return `\u27f3 retry ${state.phaseDetail}`;
+    }
+
+    case "auto_retry_end": {
+      state.retry = null;
+      if (event.success === false && event.finalError) {
+        state.errors.push(String(event.finalError));
+      }
+      state.phase = event.success === false ? "idle" : "thinking";
+      state.phaseDetail = null;
+      return null;
+    }
+
+    case "queue_update":
+      state.pendingSteers = Array.isArray(event.steering) ? event.steering.map(String) : [];
+      state.pendingFollowUps = Array.isArray(event.followUp) ? event.followUp.map(String) : [];
+      return null;
+
     case "agent_end": {
+      state.activeTool = null;
       const messages = Array.isArray(event.messages) ? event.messages : [];
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         if (messages[i]?.role === "assistant") {
@@ -420,6 +615,14 @@ export function applyEvent(state, event) {
       return null;
     }
 
+    case "agent_settled":
+      state.settled = true;
+      state.aborted = Boolean(event.aborted);
+      state.activeTool = null;
+      state.phase = event.aborted ? "aborted" : "completed";
+      state.phaseDetail = null;
+      return null;
+
     case "error":
       state.errors.push(String(event.message || event.error || "unknown error"));
       return null;
@@ -429,35 +632,128 @@ export function applyEvent(state, event) {
   }
 }
 
+const RETRY_STALL_GRACE_MS = 30_000;
+
 /**
- * Run `pi` once, streaming events.
+ * Pure, deterministic stall evaluation shared by both the live monitor
+ * (`startStallMonitor`) and on-disk `status` checks (`assessStall`).
+ *
+ * @param {object | null} snapshot
+ * @param {{ nowMs?: number, thresholdMs?: number, fallbackAnchorMs?: number }} [o]
+ * @returns {{ silentMs: number | null, activeToolMs: number | null, stalled: boolean, thresholdMs: number, warning: string | null }}
+ */
+export function evaluateStall(snapshot, { nowMs = Date.now(), thresholdMs = 0, fallbackAnchorMs } = {}) {
+  const baseThreshold = Number.isFinite(thresholdMs) && thresholdMs > 0 ? thresholdMs : 0;
+  if (!snapshot) {
+    return { silentMs: null, activeToolMs: null, stalled: false, thresholdMs: baseThreshold, warning: null };
+  }
+  if (snapshot.status && snapshot.status !== "running" && snapshot.status !== "starting") {
+    return { silentMs: null, activeToolMs: null, stalled: false, thresholdMs: baseThreshold, warning: null };
+  }
+
+  const anchorIso = snapshot.lastEventAt || snapshot.startedAt || snapshot.createdAt;
+  const parsedAnchor = anchorIso ? Date.parse(anchorIso) : Number.NaN;
+  const anchorMs = Number.isFinite(parsedAnchor)
+    ? parsedAnchor
+    : Number.isFinite(fallbackAnchorMs)
+      ? fallbackAnchorMs
+      : nowMs;
+  const silentMs = Math.max(0, nowMs - anchorMs);
+
+  let activeToolMs = null;
+  if (snapshot.activeTool?.startedAt) {
+    const toolStart = Date.parse(snapshot.activeTool.startedAt);
+    if (Number.isFinite(toolStart)) activeToolMs = Math.max(0, nowMs - toolStart);
+  }
+
+  // Respect retry backoff windows so transient rate-limit waits are not misreported as stalls.
+  let effectiveThreshold = baseThreshold;
+  if (effectiveThreshold > 0 && snapshot.phase === "retrying" && Number.isFinite(snapshot.retry?.delayMs)) {
+    effectiveThreshold = Math.max(effectiveThreshold, snapshot.retry.delayMs + RETRY_STALL_GRACE_MS);
+  }
+
+  const stalled = effectiveThreshold > 0 && silentMs >= effectiveThreshold;
+  let warning = null;
+  if (stalled) {
+    const parts = [`no events for ${formatDuration(silentMs)}`];
+    if (snapshot.activeTool?.summary) {
+      const toolDur = activeToolMs !== null ? ` for ${formatDuration(activeToolMs)}` : "";
+      parts.push(`active: ${snapshot.activeTool.summary}${toolDur}`);
+    } else if (snapshot.phase) {
+      parts.push(`phase: ${snapshot.phase}`);
+    }
+    warning = parts.join(" \u00b7 ");
+  }
+
+  return { silentMs, activeToolMs, stalled, thresholdMs: effectiveThreshold, warning };
+}
+
+/**
+ * Periodic silence watchdog that surfaces stall warnings on `progressStream`
+ * without terminating the child process.
+ */
+function startStallMonitor({ state, stallWarnMs, startedMs, progressStream, onStall }) {
+  if (!stallWarnMs || stallWarnMs <= 0) return () => {};
+  const intervalMs = Math.max(250, Math.min(30_000, Math.floor(stallWarnMs / 2)));
+  let lastWarnedAnchor = null;
+  let lastWarnedAt = 0;
+
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const assessment = evaluateStall(state, { nowMs: now, thresholdMs: stallWarnMs, fallbackAnchorMs: startedMs });
+    if (!assessment.stalled || !assessment.warning) return;
+
+    const anchorKey = state.lastEventAt || startedMs;
+    if (lastWarnedAnchor === anchorKey && now - lastWarnedAt < assessment.thresholdMs) return;
+
+    lastWarnedAnchor = anchorKey;
+    lastWarnedAt = now;
+
+    if (progressStream) progressStream.write(`[pi-runner] warning: possible stall (${assessment.warning})\n`);
+    if (typeof onStall === "function") onStall({ silentMs: assessment.silentMs, warning: assessment.warning });
+  }, intervalMs);
+  if (typeof timer.unref === "function") timer.unref();
+  return () => clearInterval(timer);
+}
+
+/**
+ * Run `pi` once in `--mode json`, streaming events.
  *
  * @param {object} o
  * @param {string[]} o.args argv (already built by buildPiArgs)
  * @param {string} o.cwd
  * @param {number} [o.timeoutMs] 0 disables the timeout
+ * @param {number} [o.stallWarnMs] 0 disables periodic stall warnings
  * @param {NodeJS.WritableStream} [o.progressStream] receives one line per tool call
  * @param {NodeJS.WritableStream} [o.rawStream] receives every raw stdout line
  * @param {(child: import("node:child_process").ChildProcess) => void} [o.onSpawn] optional hook with child handle
- * @returns {Promise<{ code: number, state: ReturnType<typeof createRunState>, stdout: string, stderr: string, timedOut: boolean, signal?: string | null }>}
+ * @param {(state: ReturnType<typeof createRunState>, event: object) => void} [o.onEvent] optional hook after each event
+ * @param {(info: { silentMs: number, warning: string }) => void} [o.onStall] optional hook on stall warning
+ * @returns {Promise<{ code: number, state: ReturnType<typeof createRunState>, stdout: string, stderr: string, timedOut: boolean, aborted: boolean, signal?: string | null }>}
  */
 export function runPi({
   args,
   cwd,
   timeoutMs = 30 * 60 * 1000,
+  stallWarnMs = 0,
   progressStream = null,
   rawStream = null,
   onSpawn = null,
+  onEvent = null,
+  onStall = null,
 }) {
   const resolved = resolvePi();
   const spec = buildSpawnSpec(resolved, args);
   const state = createRunState();
+  const startedMs = Date.now();
 
   return new Promise((resolve) => {
     let settled = false;
+    let stopStall = () => {};
     const finish = (payload) => {
       if (settled) return;
       settled = true;
+      stopStall();
       resolve(payload);
     };
 
@@ -481,6 +777,7 @@ export function runPi({
         stdout: "",
         stderr: `failed to spawn pi: ${error.message}`,
         timedOut: false,
+        aborted: false,
         signal: null,
       });
       return;
@@ -526,6 +823,8 @@ export function runPi({
           }, timeoutMs)
         : null;
 
+    stopStall = startStallMonitor({ state, stallWarnMs, startedMs, progressStream, onStall });
+
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       buffer += chunk;
@@ -555,6 +854,7 @@ export function runPi({
       }
       const progress = applyEvent(state, event);
       if (progress && progressStream) progressStream.write(`${progress}\n`);
+      if (typeof onEvent === "function") onEvent(state, event);
     }
 
     child.on("error", (error) => {
@@ -567,6 +867,7 @@ export function runPi({
         stdout: rawAll,
         stderr: `${stderr}\nspawn error: ${error.message}`.trim(),
         timedOut,
+        aborted: false,
         signal: null,
       });
     });
@@ -584,9 +885,482 @@ export function runPi({
         stdout: rawAll,
         stderr: stderr.trim(),
         timedOut,
+        aborted: state.aborted,
         signal: signal || null,
       });
     });
+  });
+}
+
+const BLOCKING_EXTENSION_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
+const RPC_SHUTDOWN_GRACE_MS = 5_000;
+
+/**
+ * Run `pi` in `--mode rpc`, sending the initial prompt over stdin and exposing
+ * a live controller for mid-run `steer`, `follow_up`, `abort`, and state queries.
+ *
+ * @param {object} o
+ * @param {string[]} o.args argv built by `buildPiArgs({ mode: "rpc", ... })`
+ * @param {string} o.prompt initial prompt sent via RPC `prompt` command
+ * @param {string} o.cwd
+ * @param {number} [o.timeoutMs] 0 disables the timeout
+ * @param {number} [o.stallWarnMs] 0 disables periodic stall warnings
+ * @param {NodeJS.WritableStream} [o.progressStream] receives human progress lines
+ * @param {NodeJS.WritableStream} [o.rawStream] receives every raw stdout/control JSONL line
+ * @param {(child: import("node:child_process").ChildProcess) => void} [o.onSpawn]
+ * @param {(state: ReturnType<typeof createRunState>, event: object) => void} [o.onEvent]
+ * @param {(info: { silentMs: number, warning: string }) => void} [o.onStall]
+ * @param {(controller: object) => void} [o.onControlReady]
+ * @returns {Promise<{ code: number, state: ReturnType<typeof createRunState>, stdout: string, stderr: string, timedOut: boolean, aborted: boolean, signal?: string | null }>}
+ */
+export function runPiRpc({
+  args,
+  prompt,
+  cwd,
+  timeoutMs = 30 * 60 * 1000,
+  stallWarnMs = 0,
+  progressStream = null,
+  rawStream = null,
+  onSpawn = null,
+  onEvent = null,
+  onStall = null,
+  onControlReady = null,
+}) {
+  const resolved = resolvePi();
+  const spec = buildSpawnSpec(resolved, args);
+  const state = createRunState();
+  const startedMs = Date.now();
+
+  return new Promise((resolve) => {
+    let finished = false;
+    let stopStall = () => {};
+    let shutdownGraceTimer = null;
+
+    const finish = (payload) => {
+      if (finished) return;
+      finished = true;
+      stopStall();
+      if (shutdownGraceTimer) {
+        clearTimeout(shutdownGraceTimer);
+        shutdownGraceTimer = null;
+      }
+      resolve(payload);
+    };
+
+    let child;
+    try {
+      child = spawn(spec.cmd, spec.args, {
+        cwd,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+      });
+    } catch (error) {
+      state.errors.push(`failed to spawn pi: ${error.message}`);
+      finish({
+        code: 127,
+        state,
+        stdout: "",
+        stderr: `failed to spawn pi: ${error.message}`,
+        timedOut: false,
+        aborted: false,
+        signal: null,
+      });
+      return;
+    }
+
+    child.stdin.on("error", () => {
+      /* ignore EPIPE if pi exits while a command is being written */
+    });
+
+    if (typeof onSpawn === "function") onSpawn(child);
+
+    let cancelEscalation = null;
+    const terminateChild = () => {
+      if (!child.pid) return;
+      if (cancelEscalation) cancelEscalation();
+      cancelEscalation = killTreeWithEscalation(child.pid);
+    };
+
+    const onParentSignal = () => {
+      terminateChild();
+    };
+    const cleanupSignals = () => {
+      if (cancelEscalation) {
+        cancelEscalation();
+        cancelEscalation = null;
+      }
+      if (process.platform !== "win32") {
+        process.removeListener("SIGINT", onParentSignal);
+        process.removeListener("SIGTERM", onParentSignal);
+      }
+    };
+    if (process.platform !== "win32") {
+      process.once("SIGINT", onParentSignal);
+      process.once("SIGTERM", onParentSignal);
+    }
+
+    let closed = false;
+    let shuttingDown = false;
+    let promptFailed = false;
+    let timedOut = false;
+    let abortRequested = false;
+    let inFlightControls = 0;
+    let pendingShutdownCheck = false;
+    let seq = 0;
+    const pending = new Map();
+
+    let buffer = "";
+    let stderr = "";
+    let rawAll = "";
+
+    const writeRecord = (record) => {
+      if (closed || !child.stdin || child.stdin.writableEnded || child.stdin.destroyed) {
+        return false;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(record)}\n`);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const sendCommand = (command, { commandTimeoutMs = 15_000 } = {}) =>
+      new Promise((res, rej) => {
+        if (closed || !child.stdin || child.stdin.writableEnded || child.stdin.destroyed) {
+          rej(new Error("pi RPC stdin is closed"));
+          return;
+        }
+        const id = `rpc-${++seq}`;
+        const cmdTimer =
+          commandTimeoutMs > 0
+            ? setTimeout(() => {
+                pending.delete(id);
+                rej(new Error(`RPC command "${command.type}" timed out after ${commandTimeoutMs}ms`));
+              }, commandTimeoutMs)
+            : null;
+        if (cmdTimer && typeof cmdTimer.unref === "function") cmdTimer.unref();
+        pending.set(id, { resolve: res, reject: rej, timer: cmdTimer });
+        if (!writeRecord({ id, ...command })) {
+          pending.delete(id);
+          if (cmdTimer) clearTimeout(cmdTimer);
+          rej(new Error("failed to write RPC command to pi stdin"));
+        }
+      });
+
+    const recordControlEvent = (action, message = null) => {
+      const ev = {
+        type: "runner_control",
+        action,
+        ...(message ? { message } : {}),
+        timestamp: new Date().toISOString(),
+      };
+      if (rawStream) rawStream.write(`${JSON.stringify(ev)}\n`);
+      if (typeof onEvent === "function") onEvent(state, ev);
+    };
+
+    const beginOrderlyShutdown = () => {
+      if (shuttingDown || closed) return;
+      shuttingDown = true;
+
+      const closeStdin = () => {
+        if (closed) return;
+        try {
+          if (child.stdin && !child.stdin.writableEnded) child.stdin.end();
+        } catch {
+          /* ignore */
+        }
+        shutdownGraceTimer = setTimeout(() => {
+          if (!closed) terminateChild();
+        }, RPC_SHUTDOWN_GRACE_MS);
+        if (typeof shutdownGraceTimer.unref === "function") shutdownGraceTimer.unref();
+      };
+
+      // Best-effort final stats fetch (gives contextUsage and fallback token totals).
+      if (!promptFailed && !closed && child.stdin && !child.stdin.writableEnded) {
+        sendCommand({ type: "get_session_stats" }, { commandTimeoutMs: 1_500 })
+          .catch(() => null)
+          .finally(closeStdin);
+      } else {
+        closeStdin();
+      }
+    };
+
+    const maybeFinishAfterSettle = () => {
+      if (!state.settled || shuttingDown || closed) return;
+      if (inFlightControls > 0) {
+        pendingShutdownCheck = true;
+        return;
+      }
+      beginOrderlyShutdown();
+    };
+
+    const controller = {
+      isActive: () => !closed && !shuttingDown && !state.settled,
+
+      async steer(message) {
+        const text = String(message ?? "").trim();
+        if (!text) return { ok: false, error: "steer message cannot be empty" };
+        if (!this.isActive()) {
+          return { ok: false, error: "job has already settled and is no longer accepting steer commands" };
+        }
+        inFlightControls += 1;
+        try {
+          const res = await sendCommand({ type: "steer", message: text });
+          if (!res.success) return { ok: false, error: res.error || "steer rejected by pi" };
+          state.steersSent += 1;
+          if (progressStream) progressStream.write(`\u21b3 steer: ${oneLine(text, 80)}\n`);
+          recordControlEvent("steer", text);
+          return { ok: true, data: res.data ?? null };
+        } catch (error) {
+          return { ok: false, error: error.message };
+        } finally {
+          inFlightControls -= 1;
+          if (pendingShutdownCheck && inFlightControls === 0) {
+            pendingShutdownCheck = false;
+            maybeFinishAfterSettle();
+          }
+        }
+      },
+
+      async followUp(message) {
+        const text = String(message ?? "").trim();
+        if (!text) return { ok: false, error: "follow-up message cannot be empty" };
+        if (!this.isActive()) {
+          return { ok: false, error: "job has already settled and is no longer accepting follow-up commands" };
+        }
+        inFlightControls += 1;
+        try {
+          const res = await sendCommand({ type: "follow_up", message: text });
+          if (!res.success) return { ok: false, error: res.error || "follow_up rejected by pi" };
+          state.followUpsSent += 1;
+          if (progressStream) progressStream.write(`\u21b3 follow-up: ${oneLine(text, 80)}\n`);
+          recordControlEvent("follow_up", text);
+          return { ok: true, data: res.data ?? null };
+        } catch (error) {
+          return { ok: false, error: error.message };
+        } finally {
+          inFlightControls -= 1;
+          if (pendingShutdownCheck && inFlightControls === 0) {
+            pendingShutdownCheck = false;
+            maybeFinishAfterSettle();
+          }
+        }
+      },
+
+      async abort({ bashOnly = false, clearQueue = true } = {}) {
+        if (closed) return { ok: false, error: "pi process has already exited" };
+        inFlightControls += 1;
+        try {
+          if (bashOnly) {
+            const res = await sendCommand({ type: "abort_bash" });
+            if (!res.success) return { ok: false, error: res.error || "abort_bash rejected by pi" };
+            if (progressStream) progressStream.write("\u21b3 abort bash command\n");
+            recordControlEvent("abort_bash");
+            return { ok: true, data: res.data ?? { bashOnly: true } };
+          }
+          let cleared = null;
+          if (clearQueue) {
+            const cq = await sendCommand({ type: "clear_queue" }).catch(() => null);
+            if (cq?.success) cleared = cq.data ?? null;
+          }
+          abortRequested = true;
+          const res = await sendCommand({ type: "abort" }, { commandTimeoutMs: 20_000 });
+          if (!res.success) return { ok: false, error: res.error || "abort rejected by pi" };
+          state.aborted = true;
+          if (progressStream) progressStream.write("\u21b3 abort requested\n");
+          recordControlEvent("abort");
+          return { ok: true, data: { aborted: true, cleared } };
+        } catch (error) {
+          return { ok: false, error: error.message };
+        } finally {
+          inFlightControls -= 1;
+          if (pendingShutdownCheck && inFlightControls === 0) {
+            pendingShutdownCheck = false;
+            maybeFinishAfterSettle();
+          }
+        }
+      },
+
+      async getState() {
+        if (closed) return { ok: false, error: "pi process has already exited" };
+        try {
+          const res = await sendCommand({ type: "get_state" }, { commandTimeoutMs: 5_000 });
+          return res.success ? { ok: true, data: res.data ?? null } : { ok: false, error: res.error || "get_state failed" };
+        } catch (error) {
+          return { ok: false, error: error.message };
+        }
+      },
+
+      async getSessionStats() {
+        if (closed) return { ok: false, error: "pi process has already exited" };
+        try {
+          const res = await sendCommand({ type: "get_session_stats" }, { commandTimeoutMs: 5_000 });
+          return res.success
+            ? { ok: true, data: res.data ?? null }
+            : { ok: false, error: res.error || "get_session_stats failed" };
+        } catch (error) {
+          return { ok: false, error: error.message };
+        }
+      },
+    };
+
+    if (typeof onControlReady === "function") onControlReady(controller);
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            terminateChild();
+          }, timeoutMs)
+        : null;
+
+    stopStall = startStallMonitor({ state, stallWarnMs, startedMs, progressStream, onStall });
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      let index = buffer.indexOf("\n");
+      while (index !== -1) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        handleLine(line);
+        index = buffer.indexOf("\n");
+      }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      if (stderr.length > 200_000) stderr = stderr.slice(-100_000);
+    });
+
+    function handleLine(line) {
+      const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (!clean.trim()) return;
+      if (rawStream) rawStream.write(`${clean}\n`);
+      const event = parseEvent(clean);
+      if (!event) {
+        rawAll += `${clean}\n`;
+        return;
+      }
+
+      if (event.type === "response") {
+        if (event.command === "get_state" && event.success && typeof event.data?.sessionId === "string") {
+          state.sessionId = event.data.sessionId;
+          if (typeof onEvent === "function") onEvent(state, { type: "session", id: state.sessionId });
+        } else if (event.command === "get_session_stats" && event.success && event.data) {
+          if (event.data.contextUsage) state.contextUsage = event.data.contextUsage;
+          if (state.usage.totalTokens === 0 && event.data.tokens) {
+            addUsage(state.usage, {
+              input: event.data.tokens.input,
+              output: event.data.tokens.output,
+              cacheRead: event.data.tokens.cacheRead,
+              cacheWrite: event.data.tokens.cacheWrite,
+              totalTokens: event.data.tokens.total,
+              cost: event.data.cost,
+            });
+          }
+        }
+        if (typeof event.id === "string" && pending.has(event.id)) {
+          const entry = pending.get(event.id);
+          pending.delete(event.id);
+          if (entry.timer) clearTimeout(entry.timer);
+          entry.resolve(event);
+        }
+        return;
+      }
+
+      if (event.type === "extension_ui_request") {
+        // Auto-cancel blocking extension dialogs so headless runs never deadlock.
+        if (BLOCKING_EXTENSION_UI_METHODS.has(event.method) && typeof event.id === "string") {
+          writeRecord({ type: "extension_ui_response", id: event.id, cancelled: true });
+        }
+        return;
+      }
+
+      const progress = applyEvent(state, event);
+      if (progress && progressStream) progressStream.write(`${progress}\n`);
+      if (typeof onEvent === "function") onEvent(state, event);
+
+      if (event.type === "agent_settled") {
+        maybeFinishAfterSettle();
+      }
+    }
+
+    const rejectAllPending = (reason) => {
+      for (const entry of pending.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
+      pending.clear();
+    };
+
+    child.on("error", (error) => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      cleanupSignals();
+      rejectAllPending(`spawn error: ${error.message}`);
+      state.errors.push(`spawn error: ${error.message}`);
+      finish({
+        code: 127,
+        state,
+        stdout: rawAll,
+        stderr: `${stderr}\nspawn error: ${error.message}`.trim(),
+        timedOut,
+        aborted: false,
+        signal: null,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      cleanupSignals();
+      if (buffer.trim()) handleLine(buffer);
+      rejectAllPending(`pi exited (code ${code ?? "null"})`);
+      if (!state.text && rawAll.trim()) state.text = rawAll.trim();
+
+      const wasAborted = state.aborted || abortRequested;
+      state.aborted = wasAborted;
+      let exitCode = code ?? (timedOut ? 124 : 1);
+      if (timedOut) exitCode = 124;
+      else if (wasAborted) exitCode = 130;
+      else if (promptFailed && exitCode === 0) exitCode = 1;
+
+      finish({
+        code: exitCode,
+        state,
+        stdout: rawAll,
+        stderr: stderr.trim(),
+        timedOut,
+        aborted: wasAborted,
+        signal: signal || null,
+      });
+    });
+
+    // Initial handshake: query sessionId, then submit the prompt.
+    sendCommand({ type: "get_state" }, { commandTimeoutMs: 10_000 }).catch(() => null);
+    sendCommand({ type: "prompt", message: String(prompt ?? "") }, { commandTimeoutMs: 30_000 })
+      .then((res) => {
+        if (!res.success) {
+          promptFailed = true;
+          state.errors.push(res.error || "prompt rejected by pi");
+          beginOrderlyShutdown();
+        } else if (res.data?.disposition === "handled") {
+          beginOrderlyShutdown();
+        }
+      })
+      .catch((error) => {
+        if (!closed && !shuttingDown) {
+          promptFailed = true;
+          state.errors.push(error.message);
+          beginOrderlyShutdown();
+        }
+      });
   });
 }
 

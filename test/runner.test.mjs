@@ -23,6 +23,8 @@ if (process.env.STUB_ARGV_LOG) {
   fs.appendFileSync(process.env.STUB_ARGV_LOG, JSON.stringify(argv) + "\\n");
 }
 const has = (flag) => argv.includes(flag);
+const modeIdx = argv.indexOf("--mode");
+const mode = modeIdx !== -1 ? argv[modeIdx + 1] : "json";
 
 if (has("--version")) {
   process.stdout.write("1.7.0-stub\\n");
@@ -36,13 +38,157 @@ if (has("auth")) {
   process.stdout.write(JSON.stringify({ status: "ready", provider: "stub" }) + "\\n");
   process.exit(0);
 }
-process.stdout.write(JSON.stringify({ type: "session", id: "stub-session" }) + "\\n");
-process.stdout.write(
-  JSON.stringify({ type: "tool_execution_start", toolName: "read", args: { path: "app.js" } }) + "\\n",
-);
-process.stdout.write(
-  JSON.stringify({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "STUB ANSWER" }] } }) + "\\n",
-);
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+if (mode === "rpc") {
+  const scenario = process.env.STUB_RPC_SCENARIO || "default";
+  const steers = [];
+  const followUps = [];
+  let bashAborted = false;
+  let aborted = false;
+  let uiCancelled = false;
+  let settled = false;
+  let waitTimer = null;
+
+  const finishRun = () => {
+    if (settled) return;
+    settled = true;
+    if (waitTimer) clearTimeout(waitTimer);
+    if (!aborted) {
+      const parts = ["STUB ANSWER"];
+      if (steers.length) parts.push("STEERED:" + steers.join("|"));
+      if (followUps.length) parts.push("FOLLOWUP:" + followUps.join("|"));
+      if (bashAborted) parts.push("BASH_ABORTED");
+      if (uiCancelled) parts.push("UI_CANCELLED");
+      send({ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", isError: false, durationMs: 120 });
+      send({
+        type: "turn_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: parts.join(" ") }],
+          usage: { input: 100, output: 25, cacheRead: 10, totalTokens: 135, cost: { total: 0.0042 } },
+        },
+      });
+    }
+    send({ type: "agent_settled", aborted });
+  };
+
+  let buf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buf += chunk;
+    let idx = buf.indexOf("\\n");
+    while (idx !== -1) {
+      const line = buf.slice(0, idx).replace(/\\r$/, "");
+      buf = buf.slice(idx + 1);
+      if (line.trim()) handleCmd(JSON.parse(line));
+      idx = buf.indexOf("\\n");
+    }
+  });
+  process.stdin.on("end", () => {
+    process.exit(0);
+  });
+
+  function handleCmd(cmd) {
+    if (cmd.type === "extension_ui_response") {
+      if (cmd.id === "ui-confirm-1" && cmd.cancelled) {
+        uiCancelled = true;
+        finishRun();
+      }
+      return;
+    }
+    switch (cmd.type) {
+      case "get_state":
+        send({
+          id: cmd.id,
+          type: "response",
+          command: "get_state",
+          success: true,
+          data: { sessionId: "stub-session", isStreaming: !settled },
+        });
+        break;
+      case "get_session_stats":
+        send({
+          id: cmd.id,
+          type: "response",
+          command: "get_session_stats",
+          success: true,
+          data: {
+            sessionId: "stub-session",
+            tokens: { input: 100, output: 25, cacheRead: 10, cacheWrite: 0, total: 135 },
+            cost: 0.0042,
+            contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 },
+          },
+        });
+        break;
+      case "prompt":
+        if (process.env.STUB_PROMPT_LOG) {
+          fs.appendFileSync(process.env.STUB_PROMPT_LOG, JSON.stringify(cmd.message) + "\\n");
+        }
+        send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+        send({ type: "agent_start" });
+        send({ type: "turn_start" });
+        send({
+          type: "message_update",
+          usage: { input: 40, output: 10, totalTokens: 50, cost: { total: 0.0015 } },
+          assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "working" },
+        });
+        send({
+          type: "tool_execution_start",
+          toolCallId: "call-1",
+          toolName: scenario.includes("bash") ? "bash" : "read",
+          args: scenario.includes("bash") ? { command: "npm test" } : { path: "app.js" },
+        });
+        if (scenario === "default") {
+          finishRun();
+        } else if (scenario === "extension-ui") {
+          send({ type: "extension_ui_request", id: "ui-confirm-1", method: "confirm", title: "Confirm", message: "Proceed?" });
+        } else if (scenario === "stall") {
+          waitTimer = setTimeout(finishRun, 3500);
+        } else {
+          // Wait for external steer/follow_up/abort commands (safety timeout 30s).
+          waitTimer = setTimeout(finishRun, 30000);
+        }
+        break;
+      case "steer":
+        steers.push(cmd.message);
+        send({ type: "queue_update", steering: [...steers], followUp: [...followUps] });
+        send({ id: cmd.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
+        if (scenario === "wait-steer-single" || (scenario === "wait-steer" && followUps.length > 0)) {
+          setTimeout(finishRun, 40);
+        }
+        break;
+      case "follow_up":
+        followUps.push(cmd.message);
+        send({ type: "queue_update", steering: [...steers], followUp: [...followUps] });
+        send({ id: cmd.id, type: "response", command: "follow_up", success: true, data: { disposition: "queued" } });
+        if (scenario === "wait-steer" && steers.length > 0) {
+          setTimeout(finishRun, 40);
+        }
+        break;
+      case "clear_queue":
+        send({ id: cmd.id, type: "response", command: "clear_queue", success: true, data: { steering: [], followUp: [] } });
+        break;
+      case "abort_bash":
+        bashAborted = true;
+        send({ id: cmd.id, type: "response", command: "abort_bash", success: true });
+        if (scenario === "wait-abort-bash") setTimeout(finishRun, 40);
+        break;
+      case "abort":
+        aborted = true;
+        send({ id: cmd.id, type: "response", command: "abort", success: true });
+        finishRun();
+        break;
+      default:
+        send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "unknown command" });
+    }
+  }
+} else {
+  send({ type: "session", id: "stub-session" });
+  send({ type: "tool_execution_start", toolName: "read", args: { path: "app.js" } });
+  send({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "STUB ANSWER" }] } });
+}
 `;
 
 /** Temp scaffolding shared by every test in this file. */
@@ -56,6 +202,7 @@ function sandbox() {
     agent: path.join(root, "agent"),
     stub: path.join(root, "pi-stub.mjs"),
     argvLog: path.join(root, "argv.log"),
+    promptLog: path.join(root, "prompt.log"),
   };
   for (const dir of [dirs.repo, dirs.jobs, dirs.prompts, dirs.agent]) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(dirs.stub, STUB);
@@ -65,24 +212,37 @@ function sandbox() {
   git("config", "user.email", "test@example.com");
   git("config", "user.name", "Test");
 
-  const run = (args, extraEnv = {}) => {
+  const makeEnv = (extraEnv = {}) => {
     const env = { ...process.env };
     delete env.PI_SUBAGENT_MODEL;
-    Object.assign(env, {
+    delete env.PI_SUBAGENT_MODE;
+    delete env.PI_SUBAGENT_STALL_SEC;
+    return Object.assign(env, {
       PI_BIN: dirs.stub,
       PI_SUBAGENT_JOBS: dirs.jobs,
       PI_SUBAGENT_PROMPTS: dirs.prompts,
       PI_CODING_AGENT_DIR: dirs.agent,
       STUB_ARGV_LOG: dirs.argvLog,
+      STUB_PROMPT_LOG: dirs.promptLog,
       ...extraEnv,
     });
-    return spawnSync(process.execPath, [RUNNER, ...args], {
+  };
+
+  const run = (args, extraEnv = {}) =>
+    spawnSync(process.execPath, [RUNNER, ...args], {
       cwd: dirs.repo,
       encoding: "utf8",
-      env,
+      env: makeEnv(extraEnv),
       windowsHide: true,
     });
-  };
+
+  const spawnAsync = (args, extraEnv = {}) =>
+    spawn(process.execPath, [RUNNER, ...args], {
+      cwd: dirs.repo,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: makeEnv(extraEnv),
+      windowsHide: true,
+    });
 
   /** Argv the stub received, newest last. */
   const stubArgv = () => {
@@ -94,7 +254,17 @@ function sandbox() {
       .map((line) => JSON.parse(line));
   };
 
-  return { ...dirs, git, run, stubArgv, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  /** RPC prompts the stub received, newest last. */
+  const stubPrompts = () => {
+    if (!fs.existsSync(dirs.promptLog)) return [];
+    return fs
+      .readFileSync(dirs.promptLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  };
+
+  return { ...dirs, git, run, spawnAsync, stubArgv, stubPrompts, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 const promptOf = (argv) => argv[argv.indexOf("--") + 1] ?? "";
@@ -173,7 +343,7 @@ test("foreground --json produces valid single JSON object on stdout", () => {
   }
 });
 
-test("an oversized review prompt travels as a file instead of breaking argv", () => {
+test("an oversized review prompt travels as a file in json mode instead of breaking argv", () => {
   const box = sandbox();
   try {
     fs.writeFileSync(path.join(box.repo, "app.js"), "export const value = 1;\n");
@@ -182,7 +352,7 @@ test("an oversized review prompt travels as a file instead of breaking argv", ()
     // A diff far bigger than the argv budget below; inline it and the spawn dies.
     fs.writeFileSync(path.join(box.repo, "app.js"), `export const value = 2;\n${"// padding line\n".repeat(600)}`);
 
-    const result = box.run(["review"], { PI_SUBAGENT_MAX_ARG_BYTES: "2000" });
+    const result = box.run(["review", "--mode", "json"], { PI_SUBAGENT_MAX_ARG_BYTES: "2000" });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /STUB ANSWER/);
 
@@ -226,7 +396,7 @@ test("review embeds small untracked files so new code is reviewed", () => {
 
     const result = box.run(["review"]);
     assert.equal(result.status, 0, result.stderr);
-    const prompt = promptOf(box.stubArgv().at(-1));
+    const prompt = box.stubPrompts().at(-1) || promptOf(box.stubArgv().at(-1));
     assert.match(prompt, /UNTRACKED_MARKER/);
   } finally {
     box.cleanup();
@@ -553,10 +723,10 @@ test("task lets pi resolve its own settings default model unless explicitly over
   }
 });
 
-test("oversized prompt automatically includes read when custom --tools omits it", () => {
+test("oversized prompt automatically includes read when custom --tools omits it in json mode", () => {
   const box = sandbox();
   try {
-    const res = box.run(["task", "x".repeat(3000), "--tools", "edit,write"], {
+    const res = box.run(["task", "x".repeat(3000), "--mode", "json", "--tools", "edit,write"], {
       PI_SUBAGENT_MAX_ARG_BYTES: "500",
     });
     assert.equal(res.status, 0, res.stderr);
@@ -640,6 +810,300 @@ test("result prints a hint when a background worker exited before writing any lo
     const res = box.run(["result", id]);
     assert.equal(res.status, 1);
     assert.match(res.stdout, /Hint:.*without --background/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+/** Helper: wait for a spawned runner process to exit and collect stdout/stderr. */
+function waitChild(child) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+/** Helper: poll status --json until a predicate matches a job within a wall-clock budget. */
+async function waitForJob(box, predicate, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const check = box.run(["status", "--json"]);
+    if (check.status === 0) {
+      const list = JSON.parse(check.stdout);
+      const found = list.find(predicate);
+      if (found) return found;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return null;
+}
+
+test("invalid --mode value is rejected with exit code 2", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["task", "hello", "--mode", "bogus"]);
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /invalid --mode/);
+    assert.equal(box.stubArgv().length, 0);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("foreground RPC job supports live status, mid-run steer, follow-up, summary log, and cleans up control.json", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "investigate auth bug"], { STUB_RPC_SCENARIO: "wait-steer" });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true && j.phase === "tool");
+    assert.ok(active, "foreground RPC job should register as running and controllable");
+
+    const detail = box.run(["status", active.id]);
+    assert.equal(detail.status, 0, detail.stderr);
+    assert.match(detail.stdout, /RPC active/);
+    assert.match(detail.stdout, /tool: read\(app\.js\)/);
+    assert.match(detail.stdout, /\$0\.0015/);
+
+    // Steer without passing job-id (auto-targets newest running job in cwd).
+    const steerRes = box.run(["steer", "only fix the auth edge case", "--json"]);
+    assert.equal(steerRes.status, 0, steerRes.stderr);
+    assert.equal(JSON.parse(steerRes.stdout).ok, true);
+
+    // Follow-up with explicit job-id.
+    const followRes = box.run(["follow-up", active.id, "add regression test", "--json"]);
+    assert.equal(followRes.status, 0, followRes.stderr);
+    assert.equal(JSON.parse(followRes.stdout).ok, true);
+
+    const finished = await done;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.match(finished.stdout, /STEERED:only fix the auth edge case/);
+    assert.match(finished.stdout, /FOLLOWUP:add regression test/);
+    assert.match(finished.stderr, /\$0\.0042/);
+
+    // Control file must be deleted on completion.
+    assert.equal(fs.existsSync(path.join(box.jobs, active.id, "control.json")), false);
+
+    const finalStatus = JSON.parse(box.run(["status", active.id, "--json"]).stdout);
+    assert.equal(finalStatus.status, "finished");
+    assert.equal(finalStatus.controllable, false);
+    assert.equal(finalStatus.steersSent, 1);
+    assert.equal(finalStatus.followUpsSent, 1);
+    assert.equal(finalStatus.contextUsage?.percent, 6);
+
+    const summaryLog = box.run(["log", active.id, "--summary"]);
+    assert.equal(summaryLog.status, 0, summaryLog.stderr);
+    assert.match(summaryLog.stdout, /\[control\] steer: only fix the auth edge case/);
+    assert.match(summaryLog.stdout, /\[control\] follow_up: add regression test/);
+    assert.match(summaryLog.stdout, /\[settled\] completed/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("abort --bash interrupts only the active bash command and lets the run finish", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "run tests", "--shell"], { STUB_RPC_SCENARIO: "wait-abort-bash" });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active, "running RPC job should expose control channel");
+
+    const ab = box.run(["abort", active.id, "--bash"]);
+    assert.equal(ab.status, 0, ab.stderr);
+    assert.match(ab.stdout, /Aborted active bash command/);
+
+    const finished = await done;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.match(finished.stdout, /BASH_ABORTED/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("graceful abort stops a running RPC job with exit 130 while preserving sessionId", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "long task"], { STUB_RPC_SCENARIO: "wait-abort" });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active);
+
+    const ab = box.run(["abort", active.id, "--json"]);
+    assert.equal(ab.status, 0, ab.stderr);
+    assert.equal(JSON.parse(ab.stdout).ok, true);
+
+    const finished = await done;
+    assert.equal(finished.code, 130, finished.stderr);
+
+    const finalMeta = JSON.parse(box.run(["status", active.id, "--json"]).stdout);
+    assert.equal(finalMeta.status, "cancelled");
+    assert.equal(finalMeta.aborted, true);
+    assert.equal(finalMeta.sessionId, "stub-session");
+    assert.equal(fs.existsSync(path.join(box.jobs, active.id, "control.json")), false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("blocking extension_ui_request is auto-cancelled so headless RPC runs never hang", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["task", "check extension ui"], { STUB_RPC_SCENARIO: "extension-ui" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /UI_CANCELLED/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("foreground stdin /steer command steers a running RPC job", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "stdin steer test"], { STUB_RPC_SCENARIO: "wait-steer-single" });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active);
+
+    child.stdin.write("/steer redirected via stdin\n");
+    const finished = await done;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.match(finished.stdout, /STEERED:redirected via stdin/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("stall warnings appear in status for silent running jobs and on live stderr", async () => {
+  const box = sandbox();
+  try {
+    // 1. Live stderr stall warning when --stall-warn 1 expires during quiet stub run.
+    const res = box.run(["task", "slow step", "--stall-warn", "1"], { STUB_RPC_SCENARIO: "stall" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /warning: possible stall/i);
+
+    // 2. Status command flags a running job whose lastEventAt is stale.
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore", windowsHide: true });
+    try {
+      const id = "task-2026-01-01T00-00-00-999999";
+      fs.mkdirSync(path.join(box.jobs, id), { recursive: true });
+      const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      fs.writeFileSync(
+        path.join(box.jobs, id, "meta.json"),
+        JSON.stringify({
+          id,
+          kind: "task",
+          cwd: box.repo,
+          status: "running",
+          phase: "tool",
+          activeTool: { name: "bash", summary: "bash(npm test)", startedAt: tenMinAgo },
+          lastEventAt: tenMinAgo,
+          startedAt: tenMinAgo,
+          createdAt: tenMinAgo,
+          updatedAt: tenMinAgo,
+          pid: sleeper.pid,
+          stallWarnMs: 60_000,
+          prompt: "stalled job",
+        }),
+      );
+
+      const statusText = box.run(["status", id]);
+      assert.equal(statusText.status, 0, statusText.stderr);
+      assert.match(statusText.stdout, /POSSIBLE STALL/);
+
+      const statusJson = JSON.parse(box.run(["status", id, "--json"]).stdout);
+      assert.equal(statusJson.stalled, true);
+      assert.match(statusJson.stallWarning, /bash\(npm test\)/);
+    } finally {
+      sleeper.kill("SIGKILL");
+    }
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("background RPC worker fails closed when prompt.txt is missing instead of running a truncated summary", () => {
+  const box = sandbox();
+  try {
+    const id = "task-2026-01-01T00-00-00-aa11bb";
+    fs.mkdirSync(path.join(box.jobs, id), { recursive: true });
+    fs.writeFileSync(
+      path.join(box.jobs, id, "meta.json"),
+      JSON.stringify({
+        id,
+        kind: "task",
+        mode: "background",
+        runMode: "rpc",
+        cwd: box.repo,
+        status: "starting",
+        phase: "queued",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        prompt: "truncated summary only",
+      }),
+    );
+    fs.writeFileSync(path.join(box.jobs, id, "argv.json"), JSON.stringify(["--mode", "rpc"]));
+
+    const res = box.run(["__run", id]);
+    assert.equal(res.status, 1);
+    assert.equal(box.stubArgv().length, 0, "pi must not be spawned when prompt.txt is missing");
+
+    const meta = JSON.parse(fs.readFileSync(path.join(box.jobs, id, "meta.json"), "utf8"));
+    assert.equal(meta.status, "failed");
+    assert.equal(meta.phase, "prompt file missing");
+    assert.equal(fs.existsSync(path.join(box.jobs, id, "control.json")), false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("fast-failing RPC spawn never leaves behind a stale control.json file", () => {
+  const box = sandbox();
+  try {
+    const missingBin = path.join(box.root, "does-not-exist-pi-binary");
+    const res = box.run(["task", "should fail to spawn", "--json"], { PI_BIN: missingBin });
+    assert.equal(res.status, 127);
+    const parsed = JSON.parse(res.stdout);
+    assert.ok(parsed.jobId);
+    assert.equal(fs.existsSync(path.join(box.jobs, parsed.jobId, "control.json")), false);
+    const meta = JSON.parse(fs.readFileSync(path.join(box.jobs, parsed.jobId, "meta.json"), "utf8"));
+    assert.equal(meta.controllable, false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("steer --stdin delivers piped multi-line text to a running RPC job", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "stdin pipe test"], { STUB_RPC_SCENARIO: "wait-steer-single" });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active);
+
+    const env = { ...process.env, PI_BIN: box.stub, PI_SUBAGENT_JOBS: box.jobs, PI_CODING_AGENT_DIR: box.agent };
+    const steerRes = spawnSync(process.execPath, [RUNNER, "steer", active.id, "--stdin", "--json"], {
+      cwd: box.repo,
+      input: "line one\nline two\n",
+      encoding: "utf8",
+      env,
+      windowsHide: true,
+    });
+    assert.equal(steerRes.status, 0, steerRes.stderr);
+    assert.equal(JSON.parse(steerRes.stdout).ok, true);
+
+    const finished = await done;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.match(finished.stdout, /STEERED:line one\nline two/);
   } finally {
     box.cleanup();
   }

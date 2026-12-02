@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 
 import {
+  assessStall,
   createJob,
   isSafeJobId,
   jobsRoot,
@@ -17,13 +18,26 @@ import {
   readArgv,
   readMeta,
   readOutput,
+  readPrompt,
   reconcile,
   resolveJobId,
   tailLog,
   updateMeta,
   writeArgv,
+  writePrompt,
 } from "../scripts/lib/jobs.mjs";
-import { elapsedOf, formatDuration, formatUsage, oneLine, shortJobId, table } from "../scripts/lib/output.mjs";
+import {
+  elapsedOf,
+  formatAge,
+  formatCost,
+  formatDuration,
+  formatLogSummary,
+  formatPhase,
+  formatUsage,
+  oneLine,
+  shortJobId,
+  table,
+} from "../scripts/lib/output.mjs";
 
 let root;
 
@@ -230,4 +244,116 @@ test("pruneJobs reconciles dead-pid running jobs before pruning", () => {
 
   assert.equal(pruneJobs(14), 1);
   assert.equal(readMeta("old-dead"), null);
+});
+
+test("formatCost, formatUsage with cost, formatPhase, and formatAge", () => {
+  assert.equal(formatCost(0), null);
+  assert.equal(formatCost(0.00001), "<$0.0001");
+  assert.equal(formatCost(0.0042), "$0.0042");
+  assert.equal(formatCost(0.125), "$0.125");
+
+  assert.equal(
+    formatUsage({ input: 100, output: 50, totalTokens: 150, cost: 0.0045 }),
+    "150 tokens (100 in, 50 out, $0.0045)",
+  );
+
+  const now = Date.parse("2026-12-01T00:05:00.000Z");
+  assert.equal(formatAge("2026-12-01T00:04:45.000Z", now), "15s ago");
+  assert.equal(
+    formatPhase(
+      {
+        status: "running",
+        phase: "tool",
+        activeTool: { summary: "bash(npm test)", startedAt: "2026-12-01T00:04:18.000Z" },
+      },
+      now,
+    ),
+    "tool: bash(npm test) (42s)",
+  );
+});
+
+test("assessStall detects silence, respects retry backoff, and ignores terminal jobs", () => {
+  const now = Date.parse("2026-12-01T00:10:00.000Z");
+
+  const active = assessStall(
+    {
+      status: "running",
+      phase: "tool",
+      lastEventAt: "2026-12-01T00:09:30.000Z",
+      activeTool: { summary: "bash(npm test)", startedAt: "2026-12-01T00:09:00.000Z" },
+    },
+    { nowMs: now, thresholdMs: 180_000 },
+  );
+  assert.equal(active.stalled, false);
+  assert.equal(active.silentMs, 30_000);
+  assert.equal(active.activeToolMs, 60_000);
+
+  const stalled = assessStall(
+    {
+      status: "running",
+      phase: "tool",
+      lastEventAt: "2026-12-01T00:04:00.000Z",
+      activeTool: { summary: "bash(sleep 999)", startedAt: "2026-12-01T00:04:00.000Z" },
+    },
+    { nowMs: now, thresholdMs: 180_000 },
+  );
+  assert.equal(stalled.stalled, true);
+  assert.match(stalled.warning, /no events for 6m00s/);
+  assert.match(stalled.warning, /bash\(sleep 999\)/);
+
+  const retrying = assessStall(
+    {
+      status: "running",
+      phase: "retrying",
+      lastEventAt: "2026-12-01T00:08:00.000Z",
+      retry: { attempt: 2, delayMs: 120_000 },
+    },
+    { nowMs: now, thresholdMs: 60_000 },
+  );
+  assert.equal(retrying.stalled, false, "retry backoff should extend effective threshold");
+
+  const done = assessStall(
+    { status: "finished", lastEventAt: "2026-12-01T00:00:00.000Z" },
+    { nowMs: now, thresholdMs: 60_000 },
+  );
+  assert.equal(done.stalled, false);
+});
+
+test("formatLogSummary filters deltas and summarizes turns, tools, retries, and controls", () => {
+  const raw = [
+    JSON.stringify({ type: "session", id: "sess-99" }),
+    JSON.stringify({ type: "turn_start" }),
+    JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "noisy" } }),
+    JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } }),
+    JSON.stringify({ type: "tool_execution_end", toolName: "bash", isError: false, durationMs: 6500 }),
+    JSON.stringify({ type: "runner_control", action: "steer", message: "focus on auth.mjs" }),
+    JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: "529 overloaded" }),
+    JSON.stringify({
+      type: "turn_end",
+      message: { role: "assistant", usage: { input: 50, output: 10, totalTokens: 60, cost: { total: 0.001 } } },
+    }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+
+  const summary = formatLogSummary(raw, 20);
+  assert.doesNotMatch(summary, /noisy/);
+  assert.match(summary, /\[session\] sess-99/);
+  assert.match(summary, /bash\(npm test\)/);
+  assert.match(summary, /bash done \(7s\)/);
+  assert.match(summary, /\[control\] steer: focus on auth\.mjs/);
+  assert.match(summary, /\[retry\] attempt 1\/3/);
+  assert.match(summary, /60 tokens/);
+  assert.match(summary, /\[settled\] completed/);
+});
+
+test("writePrompt/readPrompt and reconcile clean up stale control files", () => {
+  createJob({ id: "task-rpc-1", kind: "task", cwd: "/repo", status: "running", pid: 999_999_999 });
+  writePrompt("task-rpc-1", "full rpc prompt body");
+  assert.equal(readPrompt("task-rpc-1"), "full rpc prompt body");
+
+  fs.writeFileSync(paths("task-rpc-1").control, JSON.stringify({ port: 12345, token: "abc", pid: 999_999_999 }));
+  const reconciled = reconcile(readMeta("task-rpc-1"));
+  assert.equal(reconciled.status, "failed");
+  assert.equal(reconciled.controllable, false);
+  assert.equal(fs.existsSync(paths("task-rpc-1").control), false);
 });
