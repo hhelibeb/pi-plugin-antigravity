@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="Pi Coding Agent" width="84" height="84" />
   <h1>Pi Plugin for Antigravity</h1>
-  <p>在 <strong>Google Antigravity</strong> 中调用本地 <strong>Pi coding agent</strong> CLI 执行代码审查、根因排查与编码委派。零外部依赖，默认最小权限工具白名单。</p>
+  <p>在 <strong>Google Antigravity</strong> 中调用本地 <strong>Pi coding agent</strong> CLI 执行代码审查、根因排查与编码委派。零外部依赖，默认最小权限工具边界。</p>
   <p>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml"><img src="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/releases/latest"><img src="https://img.shields.io/github/v/release/hhelibeb/pi-plugin-antigravity?color=2f6fed" alt="最新版本" /></a>
@@ -20,7 +20,7 @@
 
 - **Skills（技能）**：`pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs`、`pi-cli-runtime`，通过 Antigravity 的渐进式披露按需加载。
 - **子代理（Subagent）**：`pi-rescue`，可通过 `invoke_subagent` 转发复杂调试或实现任务。
-- **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，默认通过 `pi --mode rpc`（支持回退 `--mode json`）驱动 Pi，提供实时阶段/成本/卡死预警、运行中 `steer` / `follow-up` / `abort` 纠偏、工具白名单与会话历史记录。
+- **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，默认通过 `pi --mode rpc`（支持回退 `--mode json`）驱动 Pi，提供实时阶段/成本/卡死预警、运行中 `steer` / `follow-up` / `abort` 纠偏、分级工具边界与会话历史记录。
 
 本项目是独立社区开源项目，设计参考了 [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) 与 [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity)，与 Google 或 Pi 官方维护者无隶属关系。
 
@@ -57,8 +57,8 @@ flowchart LR
 npx github:hhelibeb/pi-plugin-antigravity
 
 # 指定版本 Tag 或 SemVer 范围
-npx github:hhelibeb/pi-plugin-antigravity#v0.1.0
-npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.1.0"
+npx github:hhelibeb/pi-plugin-antigravity#v0.2.0
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.0"
 ```
 
 安装脚本在检测到 `agy` CLI 时会自动调用 `agy plugin install`，未检测到时则自动回退到将干净的插件文件复制到 `~/.gemini/config/plugins/pi`。
@@ -80,11 +80,11 @@ npx github:hhelibeb/pi-plugin-antigravity uninstall
 
 ```bash
 # 通过 GitHub 短路径全局安装（同时提供 `pi-plugin-antigravity` 与 `pi-runner` 命令）
-npm install -g github:hhelibeb/pi-plugin-antigravity#v0.1.0
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.0
 pi-plugin-antigravity
 
 # 或直接安装 GitHub Release 发布的 .tgz 包（无需 Git）
-npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.1.0/pi-plugin-antigravity-0.1.0.tgz
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.0/pi-plugin-antigravity-0.2.0.tgz
 pi-plugin-antigravity
 ```
 
@@ -182,17 +182,17 @@ meta.json     状态、模式、实时阶段/活跃工具、轮次、token/成�
 argv.json     后台任务完整的 pi 启动参数（与 meta.json 分离存储）
 prompt.txt    后台 RPC 任务的完整提示词（与 meta.json 分离存储）
 control.json  单任务临时 127.0.0.1 Bearer 鉴权控制端点（任务结束自动删除）
-pi.log        原始 NDJSON 事件流（前台与后台任务均实时记录）
+pi.log        原始 NDJSON 事件流（前台与后台任务均实时记录；默认过滤高频 TUI 状态刷屏事件）
 output.txt    最终助手输出文本
 ```
 
-可通过 `status [--all]`、`steer [job-id] "<指令>"`、`follow-up [job-id] "<指令>"`、`abort [job-id] [--bash]`、`result [job-id]`、`log [job-id] --summary`、`cancel [job-id]` 与 `prune [--days 14]` 监控、纠偏或清理任务记录。
+可通过 `status [--all]`、`steer [job-id] "<指令>"`、`follow-up [job-id] "<指令>"`、`abort [job-id] [--bash]`、`result [job-id]`、`log [job-id] --summary`、`cancel [job-id]` 与 `prune [--days 14]` 监控、纠偏或清理任务记录。`status` 显示的短任务 ID（如 `task…abc123`）可直接复制用于上述所有命令。
 
 ## 超长提示词处理
 
-操作系统对命令行参数长度存在硬限制（Windows 整行上限 32,767 字符，POSIX 单参数上限 128 KiB），内联大 diff 时容易触发 `ENAMETOOLONG`。
+默认的 `--mode rpc` 通过 stdin JSONL 传输提示词，不受操作系统命令行长度上限限制。
 
-当提示词超过字节预算（Windows 默认 `24,000` 字节，POSIX 默认 `100,000` 字节，可通过 `PI_SUBAGENT_MAX_ARG_BYTES` 覆盖）时：
+当使用 `--mode json` 时，操作系统对命令行参数长度存在硬限制（Windows 整行上限 32,767 字符，POSIX 单参数上限 128 KiB），内联大 diff 时容易触发 `ENAMETOOLONG`。当提示词超过字节预算（Windows 默认 `24,000` 字节，POSIX 默认 `100,000` 字节，可通过 `PI_SUBAGENT_MAX_ARG_BYTES` 覆盖）时：
 
 1. 运行器将完整提示词写入 `${PI_SUBAGENT_PROMPTS:-<tmpdir>/pi-antigravity-prompts}/`。
 2. 向 Pi 传递简短指引路径，由 Pi 使用 `read` 工具读取完整内容。
@@ -208,6 +208,7 @@ output.txt    最终助手输出文本
 | `PI_SUBAGENT_MODE` | 默认 Pi 协议模式：`rpc`（默认）或 `json` |
 | `PI_SUBAGENT_STALL_SEC` | 无新事件触发卡死预警的静默秒数阈值（默认 `300`，`0` 禁用） |
 | `PI_SUBAGENT_JOBS` | 自定义任务元数据与日志存储目录 |
+| `PI_SUBAGENT_LOG_UI` | 设为 `1` 时在 `pi.log` 中保留高频 TUI 状态刷新事件（如 `setStatus`） |
 | `PI_SUBAGENT_PROMPTS` | 自定义超长提示词临时文件目录 |
 | `PI_SUBAGENT_MAX_ARG_BYTES` | 覆盖触发提示词落盘的字节阈值 |
 | `PI_CODING_AGENT_DIR` | Pi 配置目录（默认 `~/.pi/agent`） |

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="Pi Coding Agent" width="84" height="84" />
   <h1>Pi Plugin for Antigravity</h1>
-  <p>Delegate coding, code review, and root-cause investigation from <strong>Google Antigravity</strong> to your local <strong>Pi coding agent</strong> CLI with zero external dependencies and least-privilege tool allowlists.</p>
+  <p>Delegate coding, code review, and root-cause investigation from <strong>Google Antigravity</strong> to your local <strong>Pi coding agent</strong> CLI with zero external dependencies and least-privilege tool boundaries.</p>
   <p>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml"><img src="https://github.com/hhelibeb/pi-plugin-antigravity/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/releases/latest"><img src="https://img.shields.io/github/v/release/hhelibeb/pi-plugin-antigravity?color=2f6fed" alt="Latest Release" /></a>
@@ -20,7 +20,7 @@ The plugin bundles:
 
 - **Skills** (`pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, `pi-cli-runtime`) loaded on demand through Antigravity progressive disclosure.
 - **A forwarding subagent** (`pi-rescue`) for delegating substantial debugging or implementation tasks via `invoke_subagent`.
-- **A zero-dependency Node.js runner** (`scripts/pi-runner.mjs`) that drives `pi --mode rpc` (with `--mode json` fallback), streams live progress/cost/stall diagnostics, supports mid-run `steer` / `follow-up` / `abort`, enforces tool allowlists, and records session history.
+- **A zero-dependency Node.js runner** (`scripts/pi-runner.mjs`) that drives `pi --mode rpc` (with `--mode json` fallback), streams live progress/cost/stall diagnostics, supports mid-run `steer` / `follow-up` / `abort`, enforces scoped tool boundaries, and records session history.
 
 This is an independent community project inspired by [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) and [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity). It is not affiliated with Google or the Pi maintainers.
 
@@ -57,8 +57,8 @@ This package is distributed directly through **GitHub** (no npmjs account or Git
 npx github:hhelibeb/pi-plugin-antigravity
 
 # Pin a specific release tag or SemVer range
-npx github:hhelibeb/pi-plugin-antigravity#v0.1.0
-npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.1.0"
+npx github:hhelibeb/pi-plugin-antigravity#v0.2.0
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.0"
 ```
 
 The installer automatically uses `agy plugin install` when the `agy` CLI is available, and falls back to copying a clean plugin bundle into `~/.gemini/config/plugins/pi`.
@@ -80,11 +80,11 @@ You can also install globally with `npm` (or directly from a GitHub Release `.tg
 
 ```bash
 # Install via GitHub shorthand (exposes both `pi-plugin-antigravity` and `pi-runner`)
-npm install -g github:hhelibeb/pi-plugin-antigravity#v0.1.0
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.0
 pi-plugin-antigravity
 
 # Or install directly from a GitHub Release tarball (no Git required)
-npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.1.0/pi-plugin-antigravity-0.1.0.tgz
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.0/pi-plugin-antigravity-0.2.0.tgz
 pi-plugin-antigravity
 ```
 
@@ -182,17 +182,17 @@ meta.json     status, mode, runMode, live phase/activeTool, turns, usage/cost, l
 argv.json     exact pi argv for background runs (kept separate from meta.json)
 prompt.txt    full prompt for background RPC runs (kept separate from meta.json)
 control.json  ephemeral 127.0.0.1 Bearer-authenticated RPC control endpoint (removed on exit)
-pi.log        raw NDJSON event stream (foreground and background runs)
+pi.log        raw NDJSON event stream (foreground and background runs; noisy TUI status ticks filtered by default)
 output.txt    final assistant output
 ```
 
-Use `status [--all]`, `steer [job-id] "<msg>"`, `follow-up [job-id] "<msg>"`, `abort [job-id] [--bash]`, `result [job-id]`, `log [job-id] --summary`, `cancel [job-id]`, and `prune [--days 14]` to monitor, steer, and maintain runs.
+Use `status [--all]`, `steer [job-id] "<msg>"`, `follow-up [job-id] "<msg>"`, `abort [job-id] [--bash]`, `result [job-id]`, `log [job-id] --summary`, `cancel [job-id]`, and `prune [--days 14]` to monitor, steer, and maintain runs. Short job IDs printed by `status` (e.g. `task…abc123`) can be pasted directly into any job command.
 
 ## Large prompts
 
-OS command-line limits (32,767 characters on Windows; 128 KiB per arg on POSIX) can cause `ENAMETOOLONG` errors when inlining large diffs.
+In the default `--mode rpc`, prompts travel over stdin JSONL with no OS command-line length limit.
 
-When a prompt exceeds the byte budget (`24,000` bytes on Windows, `100,000` bytes on POSIX, configurable via `PI_SUBAGENT_MAX_ARG_BYTES`):
+When running in `--mode json`, OS command-line limits (32,767 characters on Windows; 128 KiB per arg on POSIX) can cause `ENAMETOOLONG` errors when inlining large diffs. When a prompt exceeds the byte budget (`24,000` bytes on Windows, `100,000` bytes on POSIX, configurable via `PI_SUBAGENT_MAX_ARG_BYTES`):
 
 1. The runner writes the full prompt to `${PI_SUBAGENT_PROMPTS:-<tmpdir>/pi-antigravity-prompts}/`.
 2. It passes a short pointer instructing Pi to read the file with its `read` tool.
@@ -208,6 +208,7 @@ When a prompt exceeds the byte budget (`24,000` bytes on Windows, `100,000` byte
 | `PI_SUBAGENT_MODE` | Default Pi protocol mode: `rpc` (default) or `json` |
 | `PI_SUBAGENT_STALL_SEC` | Silence threshold in seconds before stall warnings (default `300`; `0` disables) |
 | `PI_SUBAGENT_JOBS` | Custom directory for stored run metadata and logs |
+| `PI_SUBAGENT_LOG_UI` | Set to `1` to include high-frequency TUI status events (e.g. `setStatus`) in `pi.log` |
 | `PI_SUBAGENT_PROMPTS` | Custom directory for materialized oversized prompt files |
 | `PI_SUBAGENT_MAX_ARG_BYTES` | Byte budget threshold for prompt materialization |
 | `PI_CODING_AGENT_DIR` | Pi configuration directory (default: `~/.pi/agent`) |

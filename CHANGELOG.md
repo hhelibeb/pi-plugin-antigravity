@@ -7,13 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Added
-- **Pi RPC mode by default (`--mode rpc`, with `--mode json` fallback)**: `pi-runner.mjs` now drives `pi --mode rpc` over stdin/stdout JSONL by default (avoiding OS argv length limits for large prompts and auto-cancelling blocking `extension_ui_request` dialogs in headless runs).
-- **Mid-run steering and graceful abort**: Added per-job ephemeral `127.0.0.1` Bearer-authenticated RPC control endpoints (`scripts/lib/control.mjs`, cleaned up on exit) and `steer`, `follow-up`, and `abort [--bash] [--keep-queue]` CLI commands (plus foreground stdin `/steer`, `/follow-up`, `/abort`, `/abort-bash` support).
-- **Live observability and stall watchdog**: Both foreground and background runs now register at start and flush throttled live snapshots (phase, active tool duration, turns, live token usage, estimated `$cost`, `contextUsage`, last event age) into `meta.json`; added activity-aware stall detection (`--stall-warn <sec>` / `PI_SUBAGENT_STALL_SEC`, respecting retry backoff) on `stderr` and `status`, plus human-readable `log --summary`.
+- **Interactive mid-run control (`steer`, `follow-up`, `abort`)**: Pi tasks now run in RPC mode by default so you can steer Pi mid-turn, queue follow-up instructions, or gracefully stop a run (or interrupt only a stuck shell command with `abort --bash`) without losing the session (`a800975`, `f1c11d4`).
+- **Live progress, cost tracking, and stall alerts**: `status` now displays live run phase, active tool duration, token usage, estimated cost, and automatic stall warnings (`--stall-warn`); added `log --summary` for a clean human-readable timeline (`a800975`, `f1c11d4`).
+- **Copy-pasteable short Job IDs**: Short IDs shown in `status` (such as `task…abc123`) now work directly in `status`, `result`, `log`, `steer`, `follow-up`, `abort`, and `cancel` (`40d8a26`).
+
+### Changed
+- **Keep Pi extensions and MCP tools working on `task` runs**: Delegated `task` runs now preserve your configured Pi extensions, MCP servers, and `codemode` tools while keeping `review` and `adversarial-review` strictly read-only and isolated; pass `--lean` on `task` to disable extensions and MCP (`40d8a26`).
+- **Breaking: `--write` and `--shell` are now independent**: Passing `--shell` alone allows command execution without enabling file-editing tools (`edit`/`write`). Combine `--write --shell` when both file edits and commands/tests are needed (`40d8a26`).
+- **Faster, cleaner `pi-rescue` forwarding subagent**: Switched the `pi-rescue` forwarding wrapper to Antigravity's lightweight `flash` model (does not affect Pi's own configured model), enabled `--quiet` by default, and allowed reading truncated output files directly so large reports return in one pass (`40d8a26`).
+
+### Fixed
+- **No false error warnings on successful runs**: Recoverable mid-run tool errors (such as a `grep`/`rg` search returning no matches) no longer print misleading failure messages when a task exits `0` (`40d8a26`).
+- **Much smaller job logs**: High-frequency TUI status updates (such as tok/s ticks) are filtered out of `pi.log` by default; set `PI_SUBAGENT_LOG_UI=1` if needed for debugging (`40d8a26`).
+- **Large prompts without CLI length limits**: Default RPC mode removes OS command-line size limits, and JSON-mode fallback handles custom `--tools` modifiers cleanly (`a800975`, `40d8a26`).
 
 ### Security
-- Documented the per-job loopback RPC control endpoint (`127.0.0.1`, 256-bit Bearer token in `control.json`) and Windows NTFS ACL vs. POSIX `0600` file-permission boundary in `SECURITY.md`.
+- Documented the loopback RPC control endpoint, OS file-permission boundaries, and strict `review` vs. scoped `task` tool boundaries in `SECURITY.md` (`f1c11d4`, `40d8a26`).
 
 ## [0.1.0] - 2026-11-28
 
