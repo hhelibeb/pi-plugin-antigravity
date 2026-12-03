@@ -241,3 +241,27 @@ test("uninstall --dir refuses to delete an unrelated directory without matching 
     box.cleanup();
   }
 });
+
+test("global install runs an agy .cmd shim located in a path with spaces (Windows)", { skip: process.platform !== "win32" }, () => {
+  const box = sandbox();
+  try {
+    const shimDir = path.join(box.root, "agy bin dir");
+    fs.mkdirSync(shimDir, { recursive: true });
+    const shim = path.join(shimDir, "agy shim.cmd");
+    fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${box.agyStub}" %*\r\n`);
+
+    const res = box.run(["--json"], { AGY_BIN: shim });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.ok, true);
+    assert.equal(out.method, "agy");
+
+    const calls = box.agyCalls();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].argv[0], "plugin");
+    assert.equal(calls[0].argv[1], "install");
+    assert.equal(calls[0].hasManifest, true);
+  } finally {
+    box.cleanup();
+  }
+});

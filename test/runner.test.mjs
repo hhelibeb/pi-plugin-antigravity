@@ -193,6 +193,24 @@ if (mode === "rpc") {
           }, 500);
           break;
         }
+        if (scenario === "same-chunk-settle-follow-up") {
+          // Response, fast new turn, and agent_settled all arrive in a single stdout chunk.
+          if (waitTimer) {
+            clearTimeout(waitTimer);
+            waitTimer = null;
+          }
+          settled = true;
+          const answer = "STUB ANSWER\\nFOLLOWUP:" + followUps.join("|");
+          process.stdout.write(
+            [
+              JSON.stringify({ id: cmd.id, type: "response", command: "follow_up", success: true, data: { disposition: "started" } }),
+              JSON.stringify({ type: "agent_start" }),
+              JSON.stringify({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: answer }] } }),
+              JSON.stringify({ type: "agent_settled", aborted: false }),
+            ].join("\\n") + "\\n",
+          );
+          break;
+        }
         send({ id: cmd.id, type: "response", command: "follow_up", success: true, data: { disposition: "queued" } });
         if (scenario === "wait-steer" && steers.length > 0) {
           setTimeout(finishRun, 40);
@@ -1047,6 +1065,11 @@ test("unwritable --output path does not leave the foreground job stuck in runnin
     const meta = JSON.parse(fs.readFileSync(path.join(box.jobs, jobDirs[0], "meta.json"), "utf8"));
     assert.equal(meta.status, "finished");
     assert.equal(meta.sessionId, "stub-session");
+    assert.match(meta.outputFileError, /could not write --output file/);
+
+    const statusText = box.run(["status", jobDirs[0]]);
+    assert.equal(statusText.status, 0, statusText.stderr);
+    assert.match(statusText.stdout, /warning:\s+could not write --output file/);
   } finally {
     box.cleanup();
   }
@@ -1094,6 +1117,31 @@ test("follow-up consumed by an extension (disposition handled) still lets the se
   }
 });
 
+test("follow-up whose new turn settles in the same stdout chunk shuts down cleanly", async () => {
+  const box = sandbox();
+  try {
+    // --timeout 12 turns a microtask-overwrite regression (hanging forever) into a fast failure.
+    const child = box.spawnAsync(["task", "same chunk follow-up", "--timeout", "12"], {
+      STUB_RPC_SCENARIO: "same-chunk-settle-follow-up",
+    });
+    const done = waitChild(child);
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true && j.phase === "tool");
+    assert.ok(active);
+
+    const started = Date.now();
+    const res = box.run(["follow-up", active.id, "fast turn", "--json"]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).ok, true);
+
+    const finished = await done;
+    assert.equal(finished.code, 0, `run must exit normally, got ${finished.code}: ${finished.stderr}`);
+    assert.ok(Date.now() - started < 10_000, "run must not wait for the timeout");
+    assert.match(finished.stdout, /FOLLOWUP:fast turn/);
+  } finally {
+    box.cleanup();
+  }
+});
+
 test("steer/follow-up treat a bare 6-hex first word as a job id only for a live job", async () => {
   const box = sandbox();
   try {
@@ -1103,6 +1151,20 @@ test("steer/follow-up treat a bare 6-hex first word as a job id only for a live 
     fs.writeFileSync(
       path.join(box.jobs, oldId, "meta.json"),
       JSON.stringify({ id: oldId, kind: "task", status: "finished", cwd: box.repo, createdAt: "2026-01-01T00:00:00.000Z" }),
+    );
+    // An unreconciled zombie job (dead PID still marked "running" on disk) must also not capture the word.
+    const zombieId = "task-2026-01-02T00-00-00-decade";
+    fs.mkdirSync(path.join(box.jobs, zombieId), { recursive: true });
+    fs.writeFileSync(
+      path.join(box.jobs, zombieId, "meta.json"),
+      JSON.stringify({
+        id: zombieId,
+        kind: "task",
+        status: "running",
+        pid: 999_999_999,
+        cwd: box.repo,
+        createdAt: "2026-01-02T00:00:00.000Z",
+      }),
     );
 
     const child = box.spawnAsync(["task", "bare suffix"], { STUB_RPC_SCENARIO: "wait-steer" });
@@ -1114,14 +1176,18 @@ test("steer/follow-up treat a bare 6-hex first word as a job id only for a live 
     assert.match(suffix, /^[0-9a-f]{6}$/i);
     const steerRes = box.run(["steer", suffix, "positive message", "--json"]);
     assert.equal(steerRes.status, 0, steerRes.stderr);
-    assert.equal(JSON.parse(steerRes.stdout).jobId ?? active.id, active.id);
+    assert.equal(JSON.parse(steerRes.stdout).jobId, active.id);
+
+    const zombieWordRes = box.run(["steer", "decade", "old bug", "--json"]);
+    assert.equal(zombieWordRes.status, 0, zombieWordRes.stderr);
+    assert.equal(JSON.parse(zombieWordRes.stdout).jobId, active.id);
 
     const followRes = box.run(["follow-up", "abc123", "is just a word", "--json"]);
     assert.equal(followRes.status, 0, followRes.stderr);
 
     const finished = await done;
     assert.equal(finished.code, 0, finished.stderr);
-    assert.match(finished.stdout, /STEERED:positive message/);
+    assert.match(finished.stdout, /STEERED:positive message\|decade old bug/);
     assert.match(finished.stdout, /FOLLOWUP:abc123 is just a word/);
   } finally {
     box.cleanup();
@@ -1147,6 +1213,14 @@ test("background --output write failure keeps the completed run finished", async
     assert.equal(statusObj.sessionId, "stub-session");
     const raw = JSON.parse(fs.readFileSync(path.join(box.jobs, jobId, "meta.json"), "utf8"));
     assert.match(raw.outputFileError, /could not write --output file/);
+
+    const statusText = box.run(["status", jobId]);
+    assert.equal(statusText.status, 0, statusText.stderr);
+    assert.match(statusText.stdout, /warning:\s+could not write --output file/);
+
+    const resultText = box.run(["result", jobId]);
+    assert.equal(resultText.status, 0, resultText.stderr);
+    assert.match(resultText.stderr, /could not write --output file/);
   } finally {
     box.cleanup();
   }

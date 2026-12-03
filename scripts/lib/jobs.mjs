@@ -439,7 +439,7 @@ export function resolveJobId(reference) {
 
   if (!isSafeJobId(value)) return null;
 
-  // Too-short fragments ("a", "task") match far too many jobs by accident.
+  // Too-short fragments ("a", "abc") match far too many jobs by accident.
   if (value.length < MIN_PARTIAL_JOB_ID_LENGTH) return null;
 
   const lowercase = value.toLowerCase();

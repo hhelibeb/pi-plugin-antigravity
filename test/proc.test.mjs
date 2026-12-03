@@ -265,6 +265,7 @@ test("buildPiArgs strict (read-only review) drops extensions, MCP, skills and pr
     assert.ok(!plain.includes(flag), `plain task must not pass ${flag}`);
   }
 });
+
 test("buildSpawnSpec keeps the cmd shim path quoted so paths with spaces survive", () => {
   const spec = buildSpawnSpec({ cmd: "C:\\Users\\John Doe\\bin\\pi.cmd", prefix: [], cmdShim: true }, ["hello world", "a&b"]);
   const line = spec.args[3];
@@ -272,6 +273,9 @@ test("buildSpawnSpec keeps the cmd shim path quoted so paths with spaces survive
   assert.ok(!line.includes('^"C:'), "the executable must not be caret-escaped");
   assert.ok(line.includes("^&"), "argument metacharacters stay escaped");
   assert.equal(spec.windowsVerbatimArguments, true);
+
+  const injected = buildSpawnSpec({ cmd: "C:\\bin\\pi.cmd\r\necho PWNED", prefix: [], cmdShim: true }, ["ok"]);
+  assert.ok(!/[\r\n]/.test(injected.args[3]), "newlines in shim executable path must be stripped");
 });
 
 test("cmd shim in a directory with spaces actually runs (Windows)", { skip: process.platform !== "win32" }, () => {
@@ -291,16 +295,40 @@ test("cmd shim in a directory with spaces actually runs (Windows)", { skip: proc
 });
 
 test("killTreeAndWait escalates to SIGKILL when the process ignores SIGTERM (POSIX)", { skip: process.platform === "win32" }, async () => {
-  const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], {
-    detached: true,
-    stdio: "ignore",
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM',()=>{});console.log('READY');setInterval(()=>{},1000)"],
+    {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    },
+  );
+  await new Promise((resolve, reject) => {
+    let out = "";
+    const readyTimer = setTimeout(() => reject(new Error("child never became ready")), 5000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      if (out.includes("READY")) {
+        clearTimeout(readyTimer);
+        resolve();
+      }
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(readyTimer);
+      reject(new Error(`child exited before READY (code=${code}, signal=${signal})`));
+    });
   });
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
   await killTreeAndWait(child.pid, 400);
-  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("pi stub survived cancel")), 3000))]);
+  const outcome = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("pi stub survived cancel")), 3000)),
+  ]);
+  assert.equal(outcome.signal, "SIGKILL", "must escalate to SIGKILL when SIGTERM is ignored");
   assert.equal(pidAlive(child.pid), false);
 });
+
 test("parseEvent ignores non-JSON and untyped lines", () => {
   assert.equal(parseEvent("plain text"), null);
   assert.equal(parseEvent('{"no":"type"}'), null);

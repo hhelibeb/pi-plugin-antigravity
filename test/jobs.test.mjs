@@ -152,6 +152,7 @@ test("reconcile does not overwrite a terminal record in the stale no-pid branch"
   assert.equal(result.status, "finished");
   assert.equal(readMeta("task-toctou-nopid").sessionId, "sess-np");
 });
+
 test("resolveJobId ignores arbitrary substrings and too-short fragments", () => {
   createJob({ id: "task-2026-05-05T00-00-00-abcdef", kind: "task", cwd: "/repo" });
   createJob({ id: "review-2026-06-06T00-00-00-123456", kind: "review", cwd: "/repo" });
@@ -163,6 +164,7 @@ test("resolveJobId ignores arbitrary substrings and too-short fragments", () => 
   assert.equal(resolveJobId("review"), "review-2026-06-06T00-00-00-123456", "a unique prefix still resolves");
   assert.equal(resolveJobId("abcdef"), "task-2026-05-05T00-00-00-abcdef", "a unique suffix still resolves");
 });
+
 test("newestJob filters by directory and status", () => {
   createJob({ id: "a-old", kind: "task", cwd: "/repo" });
   updateMeta("a-old", { createdAt: "2020-01-01T00:00:00.000Z", status: "finished" });

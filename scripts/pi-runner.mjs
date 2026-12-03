@@ -604,6 +604,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           followUpsSent: result.state.followUpsSent,
           usage: result.state.usage,
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
+          ...(outputFileError ? { outputFileError } : {}),
           finishedAt,
           stderr: result.stderr ? result.stderr.slice(-4000) : null,
         });
@@ -965,6 +966,7 @@ function cmdStatus(rest, flags, cwd) {
     const ctx = formatContextUsage(meta.contextUsage);
     if (ctx) lines.push(`context:  ${ctx}`);
     if (meta.outputFile) lines.push(`output:   ${meta.outputFile}`);
+    if (meta.outputFileError) lines.push(`warning:  ${meta.outputFileError}`);
     lines.push(`log:      ${paths(meta.id).log}`);
     process.stdout.write(`${lines.join("\n")}\n`);
     return 0;
@@ -1064,6 +1066,7 @@ function cmdResult(rest, flags, cwd) {
       .filter(Boolean)
       .join(" \u00b7 "),
   );
+  if (meta.outputFileError) warn(meta.outputFileError);
   return meta.status === "finished" ? 0 : 1;
 }
 
@@ -1184,9 +1187,11 @@ async function resolveControlTarget(rest, flags, cwd, { needsMessage = false } =
       messageTokens = rest.slice(1);
     } else if (BARE_JOB_SUFFIX_RE.test(first)) {
       // A bare 6-hex suffix could also be an ordinary word ("decade"); accept it
-      // only when it identifies exactly one *live* job.
+      // only when it identifies exactly one *live* job (reconciled so a dead
+      // zombie job on disk never swallows the message).
       const matched = resolveJobId(first);
-      const candidate = matched ? readMeta(matched) : null;
+      const rawCandidate = matched ? readMeta(matched) : null;
+      const candidate = rawCandidate ? reconcile(rawCandidate) : null;
       if (candidate && (candidate.status === "running" || candidate.status === "starting")) {
         id = matched;
         messageTokens = rest.slice(1);

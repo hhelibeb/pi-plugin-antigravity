@@ -180,7 +180,7 @@ export function quoteCmdArg(arg) {
  * @returns {string}
  */
 export function buildCmdShimCommandLine(cmd, args) {
-  const exe = `"${String(cmd).replace(/"/g, "")}"`;
+  const exe = `"${String(cmd ?? "").replace(/[\r\n"]/g, "")}"`;
   return [exe, ...args.map(quoteCmdArg)].join(" ");
 }
 
@@ -1173,16 +1173,6 @@ export function runPiRpc({
       beginOrderlyShutdown();
     };
 
-    // A successful steer/follow_up normally starts or queues another turn, so an
-    // earlier `agent_settled` no longer describes the run. `disposition: "handled"`
-    // means an extension consumed the message: no new turn (and no new
-    // agent_settled) will follow, so the pending shutdown must still happen.
-    const acceptedNewWork = (res) => {
-      if (res?.data?.disposition === "handled") return;
-      state.settled = false;
-      pendingShutdownCheck = false;
-    };
-
     const controller = {
       isActive: () => !closed && !shuttingDown && !state.settled,
 
@@ -1196,7 +1186,6 @@ export function runPiRpc({
         try {
           const res = await sendCommand({ type: "steer", message: text });
           if (!res.success) return { ok: false, error: res.error || "steer rejected by pi" };
-          acceptedNewWork(res);
           state.steersSent += 1;
           if (progressStream) progressStream.write(`\u21b3 steer: ${oneLine(text, 80)}\n`);
           recordControlEvent("steer", text);
@@ -1222,7 +1211,6 @@ export function runPiRpc({
         try {
           const res = await sendCommand({ type: "follow_up", message: text });
           if (!res.success) return { ok: false, error: res.error || "follow_up rejected by pi" };
-          acceptedNewWork(res);
           state.followUpsSent += 1;
           if (progressStream) progressStream.write(`\u21b3 follow-up: ${oneLine(text, 80)}\n`);
           recordControlEvent("follow_up", text);
@@ -1359,6 +1347,20 @@ export function runPiRpc({
               cost: event.data.cost,
             });
           }
+        }
+        // A successful steer/follow_up normally starts or queues another turn, so
+        // an earlier `agent_settled` no longer describes the run. Apply this
+        // synchronously here (before later lines in the same stdout chunk run) so
+        // a fast new turn's `agent_settled` is never overwritten by a later microtask.
+        // `disposition: "handled"` means an extension consumed the message without
+        // starting a new turn, so any pending shutdown must still happen.
+        if (
+          (event.command === "steer" || event.command === "follow_up") &&
+          event.success &&
+          event.data?.disposition !== "handled"
+        ) {
+          state.settled = false;
+          pendingShutdownCheck = false;
         }
         if (typeof event.id === "string" && pending.has(event.id)) {
           const entry = pending.get(event.id);
@@ -1572,6 +1574,18 @@ export function killTree(pid, signal = "SIGTERM") {
   }
 }
 
+/** Check whether a pid or any process in its POSIX process group is still alive. */
+function treeAlive(pid) {
+  if (pidAlive(pid)) return true;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Send SIGTERM to a process tree and escalate to SIGKILL after `graceMs` on POSIX
  * if the process is still alive (Windows `taskkill /t /f` is already forceful).
@@ -1587,7 +1601,7 @@ export function killTreeWithEscalation(pid, graceMs = 3000) {
   if (process.platform === "win32" || graceMs <= 0) return () => {};
 
   const timer = setTimeout(() => {
-    if (pidAlive(pid)) killTree(pid, "SIGKILL");
+    if (treeAlive(pid)) killTree(pid, "SIGKILL");
   }, graceMs);
   if (typeof timer.unref === "function") timer.unref();
   return () => clearTimeout(timer);
@@ -1605,22 +1619,11 @@ export async function killTreeAndWait(pid, graceMs = 3000) {
   if (!pid) return;
   killTree(pid, "SIGTERM");
   if (process.platform === "win32") return; // taskkill /t /f is already forceful
-  // The group leader may exit on SIGTERM while a SIGTERM-ignoring descendant in
-  // the same process group survives, so consider the whole group, not just the leader.
-  const treeAlive = () => {
-    if (pidAlive(pid)) return true;
-    try {
-      process.kill(-pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
   const deadline = Date.now() + graceMs;
-  while (treeAlive() && Date.now() < deadline) {
+  while (treeAlive(pid) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  if (treeAlive()) killTree(pid, "SIGKILL");
+  if (treeAlive(pid)) killTree(pid, "SIGKILL");
 }
 
 /** Check whether a pid is still alive. */

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Read-only isolation for reviews**: eview / dversarial-review now also pass `--no-extensions --no-mcp --no-skills --no-prompt-templates`, matching the documented guarantee for untrusted diffs.
+- **Read-only isolation for reviews**: `review` / `adversarial-review` now also pass `--no-extensions --no-mcp --no-skills --no-prompt-templates`, matching the documented guarantee for untrusted diffs.
 - **Follow-up / steer shutdown race**: a follow-up or steer accepted right after `agent_settled` no longer shuts the run down; a message consumed by an extension (`disposition: "handled"`) still lets the run finish.
 - **Job state races**: `reconcile` re-reads `meta.json` before marking a job failed, so a job that just finished keeps its exit code, session and usage.
 - **Job id resolution**: dropped arbitrary substring matching and short fragments; `steer` / `follow-up` only treat the first word as a job id when it looks like one (or is a 6-hex suffix of a live job).
