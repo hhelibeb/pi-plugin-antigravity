@@ -142,6 +142,11 @@ if (mode === "rpc") {
         });
         if (scenario === "default") {
           finishRun();
+        } else if (scenario === "recovered-tool-error") {
+          send({ type: "extension_ui_request", id: "ui-status-1", method: "setStatus", statusKey: "tps", statusText: "42 tok/s" });
+          send({ type: "extension_ui_request", id: "ui-status-2", method: "setStatus", statusKey: "tps", statusText: "45 tok/s" });
+          send({ type: "tool_execution_end", toolCallId: "call-err", toolName: "powershell", isError: true, durationMs: 50 });
+          finishRun();
         } else if (scenario === "extension-ui") {
           send({ type: "extension_ui_request", id: "ui-confirm-1", method: "confirm", title: "Confirm", message: "Proceed?" });
         } else if (scenario === "stall") {
@@ -268,7 +273,8 @@ function sandbox() {
 }
 
 const promptOf = (argv) => argv[argv.indexOf("--") + 1] ?? "";
-const toolsOf = (argv) => argv[argv.indexOf("--tools") + 1] ?? null;
+const toolsOf = (argv) => (argv.includes("--tools") ? argv[argv.indexOf("--tools") + 1] : null);
+const excludeToolsOf = (argv) => (argv.includes("--exclude-tools") ? argv[argv.indexOf("--exclude-tools") + 1] : null);
 
 test("help and version flags exit cleanly without spawning pi", () => {
   const box = sandbox();
@@ -303,25 +309,37 @@ test("review keeps pi read-only even when --shell is passed", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /STUB ANSWER/);
     assert.equal(toolsOf(box.stubArgv().at(-1)), "read,grep,find,ls");
+    assert.equal(excludeToolsOf(box.stubArgv().at(-1)), null);
     assert.match(result.stderr, /read-only/);
   } finally {
     box.cleanup();
   }
 });
 
-test("task keeps the delegation presets and supports --flag=value", () => {
+test("task enforces orthogonal --write and --shell presets and supports --lean and --flag=value", () => {
   const box = sandbox();
   try {
     assert.equal(box.run(["task", "look around"]).status, 0);
-    assert.equal(toolsOf(box.stubArgv().at(-1)), "read,grep,find,ls");
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+grep,+find,+ls");
+    assert.equal(excludeToolsOf(box.stubArgv().at(-1)), "edit,write,bash,powershell");
 
     assert.equal(box.run(["task", "edit it", "--write"]).status, 0);
-    assert.equal(toolsOf(box.stubArgv().at(-1)), "read,grep,find,ls,edit,write");
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+grep,+find,+ls,+edit,+write");
+    assert.equal(excludeToolsOf(box.stubArgv().at(-1)), "bash,powershell");
 
-    assert.equal(box.run(["task", "run it", "--shell", "--model=stub/fast"]).status, 0);
-    const lastArgv = box.stubArgv().at(-1);
-    assert.match(toolsOf(lastArgv), /bash,powershell$/);
-    assert.equal(lastArgv[lastArgv.indexOf("--model") + 1], "stub/fast");
+    assert.equal(box.run(["task", "run readonly script", "--shell", "--model=stub/fast"]).status, 0);
+    const shellArgv = box.stubArgv().at(-1);
+    assert.equal(toolsOf(shellArgv), "+read,+grep,+find,+ls,+bash,+powershell");
+    assert.equal(excludeToolsOf(shellArgv), "edit,write");
+    assert.equal(shellArgv[shellArgv.indexOf("--model") + 1], "stub/fast");
+
+    assert.equal(box.run(["task", "edit and test", "--write", "--shell"]).status, 0);
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+grep,+find,+ls,+edit,+write,+bash,+powershell");
+    assert.equal(excludeToolsOf(box.stubArgv().at(-1)), null);
+
+    assert.equal(box.run(["task", "lean readonly", "--lean"]).status, 0);
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "read,grep,find,ls");
+    assert.equal(excludeToolsOf(box.stubArgv().at(-1)), null);
   } finally {
     box.cleanup();
   }
@@ -1104,6 +1122,54 @@ test("steer --stdin delivers piped multi-line text to a running RPC job", async 
     const finished = await done;
     assert.equal(finished.code, 0, finished.stderr);
     assert.match(finished.stdout, /STEERED:line one\nline two/);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("recovered tool error does not print a false failure on exit 0, and setStatus ticks are omitted from pi.log", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["task", "recover and finish"], { STUB_RPC_SCENARIO: "recovered-tool-error" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /STUB ANSWER/);
+    assert.ok(!res.stderr.includes("powershell failed"), `unexpected false failure in stderr: ${res.stderr}`);
+
+    const statusAll = box.run(["status", "--all"]);
+    assert.equal(statusAll.status, 0, statusAll.stderr);
+    const shortIdMatch = /task\u2026[0-9a-f]{6}/.exec(statusAll.stdout);
+    assert.ok(shortIdMatch, `expected short job id in status output: ${statusAll.stdout}`);
+
+    // The short display id copied from `status --all` must work directly in follow-up commands.
+    const detail = box.run(["status", shortIdMatch[0], "--json"]);
+    assert.equal(detail.status, 0, detail.stderr);
+    const parsedDetail = JSON.parse(detail.stdout);
+    assert.equal(parsedDetail.status, "finished");
+
+    // Verify noisy setStatus extension_ui_request ticks were filtered out of pi.log.
+    const rawLog = fs.readFileSync(parsedDetail.logPath, "utf8");
+    assert.ok(!rawLog.includes("setStatus"), "setStatus UI ticks must not bloat pi.log");
+
+    // Verify --json exposes toolErrors separately from fatal errors.
+    const jsonRes = box.run(["task", "recover json", "--json"], { STUB_RPC_SCENARIO: "recovered-tool-error" });
+    assert.equal(jsonRes.status, 0, jsonRes.stderr);
+    const parsedJson = JSON.parse(jsonRes.stdout);
+    assert.deepEqual(parsedJson.errors, []);
+    assert.deepEqual(parsedJson.toolErrors, ["powershell failed"]);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("oversized json-mode prompt with modifier-only --tools adds +read instead of an invalid mixed list", () => {
+  const box = sandbox();
+  try {
+    const bigPrompt = "x".repeat(4000);
+    const res = box.run(["task", "--mode", "json", "--tools", "+codemode,-read", bigPrompt], {
+      PI_SUBAGENT_MAX_ARG_BYTES: "500",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+codemode");
   } finally {
     box.cleanup();
   }

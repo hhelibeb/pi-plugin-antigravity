@@ -233,10 +233,13 @@ function flagBool(flags, name) {
 // shared run plumbing
 // ---------------------------------------------------------------------------
 
-/** Tools preset implied by the delegation flags. */
+/** Tools preset implied by the orthogonal `--write` and `--shell` flags. */
 function presetFromFlags(flags) {
-  if (flagBool(flags, "shell")) return "shell";
-  if (flagBool(flags, "write")) return "edit";
+  const write = flagBool(flags, "write");
+  const shell = flagBool(flags, "shell");
+  if (write && shell) return "full";
+  if (shell) return "shell";
+  if (write) return "edit";
   return "readonly";
 }
 
@@ -318,9 +321,17 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
       warn(
         `prompt is ${materialized.bytes} bytes (over the ${materialized.limit}-byte argv limit) — pi will read it from ${materialized.file}`,
       );
-      if (tools && !tools.includes("read")) {
-        tools = ["read", ...tools];
-        warn('oversized prompt requires file reading — adding "read" to --tools');
+      if (tools) {
+        const isModifierList = tools.every((entry) => entry.startsWith("+") || entry.startsWith("-"));
+        if (isModifierList) {
+          if (!tools.includes("+read")) {
+            tools = ["+read", ...tools.filter((entry) => entry !== "-read")];
+            warn('oversized prompt requires file reading — adding "+read" to --tools');
+          }
+        } else if (!tools.includes("read")) {
+          tools = ["read", ...tools];
+          warn('oversized prompt requires file reading — adding "read" to --tools');
+        }
       }
     }
   }
@@ -334,6 +345,7 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
     tools,
     sessionId,
     lean: flagBool(flags, "lean"),
+    strict: Boolean(forcePreset),
     projectTrust: flagBool(flags, "no-project-trust") ? false : true,
   });
 
@@ -616,6 +628,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           usage: result.state.usage,
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
           errors: result.state.errors,
+          toolErrors: result.state.toolErrors,
           text,
           stderr: result.stderr || null,
         },
@@ -651,6 +664,9 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
     warn(footer);
     if (result.stderr) warn(result.stderr.split("\n").slice(-5).join("\n"));
     else if (result.state.errors.length) warn(result.state.errors.slice(-3).join("\n"));
+    else if (result.code !== 0 && result.state.toolErrors.length) {
+      warn(result.state.toolErrors.slice(-3).join("\n"));
+    }
   }
 
   return result.code;
@@ -1116,7 +1132,7 @@ function readStdinText() {
   });
 }
 
-const JOB_ID_PREFIX_RE = /^(?:task|review|adversarial-review)-\d{4}-/;
+const JOB_ID_PREFIX_RE = /^(?:task|review|adversarial-review)(?:-\d{4}-|\u2026|\.\.\.)/;
 
 /**
  * Resolve target running job and optional message for `steer`, `follow-up`, and `abort`.
@@ -1464,8 +1480,8 @@ Commands:
   help                                   Show this help text
 
 Options:
-  --write            Let pi edit files (tools: read,grep,find,ls,edit,write)
-  --shell            Also allow command execution (adds bash,powershell)
+  --write            Allow file edits (enables edit,write; keeps bash,powershell disabled)
+  --shell            Allow command execution (enables bash,powershell; combine with --write for both)
   --tools <list>     Explicit tool allowlist, overrides --write/--shell
   --mode <rpc|json>  Pi protocol mode (default: rpc; json for one-shot batch mode)
   --background       Detach as a background job and return its id
@@ -1483,7 +1499,7 @@ Options:
   --model <id>       Model for this run (default: pi's configured default)
   --thinking <lvl>   Thinking level (off|minimal|low|medium|high|xhigh|max)
   --timeout <sec>    Kill the run after n seconds (0 disables; default 1800 foreground, 3600 background)
-  --lean             Skip extensions, MCP servers, skills and prompt templates
+  --lean             Skip extensions, MCP, skills, prompt templates and enforce strict --tools allowlist
   --no-project-trust Ignore project-local files (pi's --no-approve)
   --output <file>    Also write the result text to a file (works with --background)
   --json             Machine-readable output (setup, status, result, review, task, steer, follow-up, abort)
@@ -1501,6 +1517,7 @@ Environment:
   PI_SUBAGENT_MODE           Default protocol mode: rpc (default) or json
   PI_SUBAGENT_STALL_SEC      Silence threshold in seconds before stall warnings (default: 300; 0 disables)
   PI_SUBAGENT_JOBS           Override the job store directory
+  PI_SUBAGENT_LOG_UI         Set to 1 to include noisy TUI setStatus events in pi.log
   PI_SUBAGENT_PROMPTS        Override where oversized prompts are materialised
   PI_SUBAGENT_MAX_ARG_BYTES  Override the argv byte budget for prompt materialisation (json mode)
   PI_CODING_AGENT_DIR        Pi config dir (default: ~/.pi/agent)

@@ -4,9 +4,10 @@
 
 `pi-plugin-antigravity` invokes your local `pi` coding agent CLI via `pi-runner.mjs`. Keep these boundaries in mind:
 
-- **Read-only by default**: `review`, `adversarial-review`, and plain `task` runs restrict `pi` to `--tools read,grep,find,ls`. On `review` commands, `--write`, `--shell`, and `--tools` are ignored with a warning.
-- **File edits (`--write`)**: Grants `edit` and `write` tools in addition to read-only tools.
-- **Command execution (`--shell`)**: Grants `bash` and `powershell`, which execute with your local OS user privileges. Only pass `--shell` when command execution (such as tests, builds, or git commands) is intended.
+- **Strict read-only reviews**: `review` and `adversarial-review` always enforce the strict allowlist `--tools read,grep,find,ls` (disabling extensions, MCP tools, and `codemode` against untrusted diffs). `--write`, `--shell`, and `--tools` are ignored with a warning.
+- **Scoped `task` boundaries**: Plain `task` runs exclude `edit,write,bash,powershell` via `--exclude-tools` while keeping user-configured extensions, MCP adapters, `tool_search`, and `codemode` available. Pass `--lean` to disable extensions/MCP and enforce a strict `--tools` allowlist.
+- **File edits (`--write`)**: Enables `edit` and `write` while keeping `bash` and `powershell` excluded.
+- **Command execution (`--shell`)**: Enables `bash` and `powershell` while keeping `edit` and `write` excluded (combine `--write --shell` for both). Note that shell commands run with your local OS user privileges and can still write files via shell redirection — only pass `--shell` when command execution (such as tests, builds, scripts, or git commands) is intended.
 - **Project trust (`--approve` / `--no-project-trust`)**: Non-interactive runs pass `--approve` by default so trust prompts do not hang. Pass `--no-project-trust` in untrusted repositories to send `--no-approve` instead.
 - **Untrusted repository content (prompt injection)**: Code reviews inline repository diffs and small untracked files (skipping symlinks and binary files). `buildReviewPrompt` wraps repository content in dynamically sized Markdown backtick fences to prevent fence breakout and instructs Pi to treat diffs and file contents strictly as untrusted data.
 - **Strict argument parsing**: Unknown flags and missing option values exit with code `2` before spawning `pi`, preventing typos from altering tool permissions or injecting flags.

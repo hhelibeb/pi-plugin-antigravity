@@ -382,26 +382,50 @@ export function liveStats(id) {
 }
 
 /**
- * Resolve a user-supplied job reference: a full id, a unique prefix, or a
- * unique suffix (the part `status` shows after the ellipsis).
+ * Resolve a user-supplied job reference: a full id, a short display id
+ * (`prefix\u2026suffix` or `prefix...suffix`), a unique prefix, or a unique suffix.
  * @param {string} reference
  * @returns {string | null} the full job id
  */
 export function resolveJobId(reference) {
   const value = String(reference || "").trim();
-  if (!value || !isSafeJobId(value)) return null;
-  if (readMeta(value)) return value;
+  if (!value) return null;
+
+  // Prefer an exact full-id match before interpreting ellipsis or partial references.
+  if (isSafeJobId(value) && readMeta(value)) return value;
 
   const root = jobsRoot();
   if (!fs.existsSync(root)) return null;
-  const lowercase = value.toLowerCase();
-  const matches = fs
-    .readdirSync(root)
-    .filter((name) => isSafeJobId(name) && fs.existsSync(path.join(root, name, "meta.json")))
-    .filter((name) => {
+
+  let entries;
+  try {
+    entries = fs.readdirSync(root);
+  } catch {
+    return null;
+  }
+
+  const validJobs = entries.filter((name) => isSafeJobId(name) && fs.existsSync(path.join(root, name, "meta.json")));
+
+  const ellipsisMatch = /^([A-Za-z0-9._-]+)(?:\u2026|\.\.\.)([A-Za-z0-9._-]+)$/.exec(value);
+  if (ellipsisMatch) {
+    const [, prefix, suffix] = ellipsisMatch;
+    if (!isSafeJobId(prefix) || !isSafeJobId(suffix)) return null;
+    const prefixLower = prefix.toLowerCase();
+    const suffixLower = suffix.toLowerCase();
+    const matches = validJobs.filter((name) => {
       const lowered = name.toLowerCase();
-      return lowered.startsWith(lowercase) || lowered.endsWith(lowercase) || lowered.includes(lowercase);
+      return lowered.startsWith(prefixLower) && lowered.endsWith(suffixLower);
     });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  if (!isSafeJobId(value)) return null;
+
+  const lowercase = value.toLowerCase();
+  const matches = validJobs.filter((name) => {
+    const lowered = name.toLowerCase();
+    return lowered.startsWith(lowercase) || lowered.endsWith(lowercase) || lowered.includes(lowercase);
+  });
 
   return matches.length === 1 ? matches[0] : null;
 }

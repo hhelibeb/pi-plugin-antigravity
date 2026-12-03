@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { parseArgv } from "../scripts/pi-runner.mjs";
 import {
+  TOOL_EXCLUDES,
   TOOL_PRESETS,
   applyEvent,
   buildPiArgs,
@@ -14,6 +15,7 @@ import {
   parseEvent,
   quoteCmdArg,
   resolveNpmShimCli,
+  shouldWriteRawLog,
   summarizeToolCall,
   toolArgs,
 } from "../scripts/lib/proc.mjs";
@@ -127,18 +129,96 @@ test("quoteCmdArg escapes cmd.exe metacharacters to prevent command injection", 
   assert.ok(!/(?<!\^)%/.test(quoted), "unescaped % must not remain");
 });
 
-test("toolArgs maps presets to an allowlist", () => {
-  assert.deepEqual(toolArgs({ preset: "readonly" }), ["--tools", "read,grep,find,ls"]);
-  assert.deepEqual(toolArgs({ preset: "edit" }), ["--tools", "read,grep,find,ls,edit,write"]);
-  assert.ok(toolArgs({ preset: "shell" })[1].includes("bash"));
+test("toolArgs uses incremental --tools + --exclude-tools by default, strict allowlists with --lean/strict, and fails closed on unknown presets", () => {
+  assert.deepEqual(toolArgs({ preset: "readonly" }), [
+    "--tools",
+    "+read,+grep,+find,+ls",
+    "--exclude-tools",
+    "edit,write,bash,powershell",
+  ]);
+  assert.deepEqual(toolArgs({ preset: "edit" }), [
+    "--tools",
+    "+read,+grep,+find,+ls,+edit,+write",
+    "--exclude-tools",
+    "bash,powershell",
+  ]);
+  assert.deepEqual(toolArgs({ preset: "shell" }), [
+    "--tools",
+    "+read,+grep,+find,+ls,+bash,+powershell",
+    "--exclude-tools",
+    "edit,write",
+  ]);
+  assert.deepEqual(toolArgs({ preset: "full" }), [
+    "--tools",
+    "+read,+grep,+find,+ls,+edit,+write,+bash,+powershell",
+  ]);
+
+  assert.deepEqual(toolArgs({ preset: "readonly", strict: true }), ["--tools", "read,grep,find,ls"]);
+  assert.deepEqual(toolArgs({ preset: "readonly", lean: true }), ["--tools", "read,grep,find,ls"]);
+  assert.deepEqual(toolArgs({ preset: "edit", lean: true }), ["--tools", "read,grep,find,ls,edit,write"]);
+  assert.deepEqual(toolArgs({ preset: "shell", lean: true }), ["--tools", "read,grep,find,ls,bash,powershell"]);
+  assert.deepEqual(toolArgs({ preset: "full", lean: true }), [
+    "--tools",
+    "read,grep,find,ls,edit,write,bash,powershell",
+  ]);
+
+  // Unknown preset must fail closed to readonly rather than returning [].
+  assert.deepEqual(toolArgs({ preset: "unknown-preset" }), [
+    "--tools",
+    "+read,+grep,+find,+ls",
+    "--exclude-tools",
+    "edit,write,bash,powershell",
+  ]);
+  assert.deepEqual(toolArgs({ preset: "unknown-preset", strict: true }), ["--tools", "read,grep,find,ls"]);
+
   assert.deepEqual(toolArgs({ tools: ["read", "ls"] }), ["--tools", "read,ls"]);
   assert.deepEqual(toolArgs({ preset: "edit", tools: ["read"] }), ["--tools", "read"]);
 });
 
-test("TOOL_PRESETS never grants shell access to the readonly or edit preset", () => {
+test("TOOL_PRESETS and TOOL_EXCLUDES enforce orthogonal write and shell boundaries", () => {
   assert.ok(!TOOL_PRESETS.readonly.includes("bash"));
   assert.ok(!TOOL_PRESETS.edit.includes("bash"));
   assert.ok(!TOOL_PRESETS.edit.includes("powershell"));
+  assert.ok(!TOOL_PRESETS.shell.includes("edit"));
+  assert.ok(!TOOL_PRESETS.shell.includes("write"));
+  assert.ok(TOOL_PRESETS.full.includes("edit"));
+  assert.ok(TOOL_PRESETS.full.includes("bash"));
+
+  assert.ok(TOOL_EXCLUDES.readonly.includes("edit"));
+  assert.ok(TOOL_EXCLUDES.readonly.includes("bash"));
+  assert.ok(TOOL_EXCLUDES.edit.includes("bash"));
+  assert.ok(!TOOL_EXCLUDES.edit.includes("edit"));
+  assert.ok(TOOL_EXCLUDES.shell.includes("edit"));
+  assert.ok(!TOOL_EXCLUDES.shell.includes("bash"));
+  assert.deepEqual(TOOL_EXCLUDES.full, []);
+});
+
+test("shouldWriteRawLog filters noisy headless UI status ticks unless PI_SUBAGENT_LOG_UI=1", () => {
+  const prev = process.env.PI_SUBAGENT_LOG_UI;
+  try {
+    delete process.env.PI_SUBAGENT_LOG_UI;
+    assert.equal(shouldWriteRawLog({ type: "extension_ui_request", method: "setStatus" }), false);
+    assert.equal(shouldWriteRawLog({ type: "extension_ui_request", method: "setWidget" }), false);
+    assert.equal(shouldWriteRawLog({ type: "extension_ui_request", method: "confirm" }), true);
+    assert.equal(shouldWriteRawLog({ type: "tool_execution_start", toolName: "read" }), true);
+    assert.equal(shouldWriteRawLog(null), true);
+
+    process.env.PI_SUBAGENT_LOG_UI = "1";
+    assert.equal(shouldWriteRawLog({ type: "extension_ui_request", method: "setStatus" }), true);
+  } finally {
+    if (prev === undefined) delete process.env.PI_SUBAGENT_LOG_UI;
+    else process.env.PI_SUBAGENT_LOG_UI = prev;
+  }
+});
+
+test("applyEvent records recoverable tool errors separately from fatal errors", () => {
+  const state = createRunState();
+  applyEvent(state, { type: "tool_execution_end", toolName: "powershell", isError: true });
+  assert.deepEqual(state.toolErrors, ["powershell failed"]);
+  assert.deepEqual(state.errors, []);
+
+  applyEvent(state, { type: "error", message: "provider failed" });
+  assert.deepEqual(state.errors, ["provider failed"]);
 });
 
 test("buildPiArgs puts the prompt last behind -- and uses json mode", () => {

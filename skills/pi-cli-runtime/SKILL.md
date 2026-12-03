@@ -20,7 +20,7 @@ node "<plugin-root>/scripts/pi-runner.mjs" <command> [options] [args...]
 | `setup` | Verify `pi` binary, auth, default model, git repo, and job store | `--json` |
 | `review [focus]` | Read-only code review of git changes | `--base <ref>`, `--focus <text>`, `--output <file>`, `--json` |
 | `adversarial-review [focus]` | Read-only design review challenging assumptions and trade-offs | same as `review` |
-| `task "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--mode <rpc\|json>`, `--stall-warn <sec>`, `--output <file>`, `--json`, `--background` |
+| `task "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--lean`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--mode <rpc\|json>`, `--stall-warn <sec>`, `--output <file>`, `--json`, `--background` |
 | `steer [id] "<msg>"` | Inject a mid-run steering instruction into a running RPC job | `--job <id>`, `--stdin`, `--json` |
 | `follow-up [id] "<msg>"` | Queue a follow-up instruction after the current run settles | `--job <id>`, `--stdin`, `--json` |
 | `abort [id]` | Gracefully abort a running RPC job (or only its active bash tool) | `--job <id>`, `--bash`, `--keep-queue`, `--json` |
@@ -34,9 +34,11 @@ Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `t
 
 ## Runtime guarantees
 
-- **Tool allowlists**:
-  - `review` and `adversarial-review` are locked to `read,grep,find,ls` (`--write`, `--shell`, and `--tools` are ignored with a warning).
-  - `task` defaults to `read,grep,find,ls`. `--write` adds `edit,write`; `--shell` adds `edit,write,bash,powershell`; `--tools a,b,c` replaces the preset.
+- **Tool boundaries**:
+  - `review` and `adversarial-review` are locked to the strict allowlist `--tools read,grep,find,ls` (`--write`, `--shell`, and `--tools` are ignored with a warning).
+  - `task` defaults to read-only built-in tools while preserving user extensions, MCP adapters, `tool_search`, and `codemode` via incremental `--tools +...` plus `--exclude-tools ...`.
+  - `--write` enables `edit,write` (excludes `bash,powershell`); `--shell` enables `bash,powershell` (excludes `edit,write`, though shell commands themselves still run with OS user privileges); `--write --shell` enables both.
+  - `--lean` switches to a strict `--tools` allowlist and disables extensions, MCP, skills, and prompt templates; explicit `--tools a,b,c` replaces the preset.
 - **Model resolution**: `--model` is only passed to `pi` when explicitly specified via `--model` or `PI_SUBAGENT_MODEL`. Otherwise `pi` resolves its own configured default model and provider credentials.
 - **Oversized prompt handling**: In `--mode rpc` (default), prompts travel over stdin JSONL with no OS argv ceiling. In `--mode json`, prompts exceeding the OS argv budget (24,000 bytes on Windows, 100,000 bytes on POSIX, configurable via `PI_SUBAGENT_MAX_ARG_BYTES`) are written to `${PI_SUBAGENT_PROMPTS:-<tmpdir>/pi-antigravity-prompts}` and passed as a file pointer for Pi's `read` tool (adding `read` automatically if custom `--tools` omits it).
 - **Mid-run steering & live observability**: Each running RPC job (foreground or background) registers in the job store at start, writes throttled live snapshots (phase, active tool duration, turns, token usage, estimated cost, last event timestamp, stall warnings), and opens an ephemeral `127.0.0.1` Bearer-authenticated control endpoint (`control.json`, mode `0600` on POSIX, removed on exit) for `steer`, `follow-up`, and `abort [--bash]`. Note: `steer` queues for after the current tool finishes; use `abort --bash` to interrupt a stuck shell command.

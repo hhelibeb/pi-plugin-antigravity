@@ -213,14 +213,26 @@ test("liveStats parses JSON events and ignores literal tool_execution_start stri
   assert.deepEqual(liveStats("missing"), { toolCalls: 0, lastTool: null });
 });
 
-test("resolveJobId accepts a full id, a unique prefix, or a unique suffix", () => {
+test("resolveJobId accepts a full id, short display id, unique prefix, or unique suffix", () => {
   createJob({ id: "task-2026-01-01T00-00-00-aaaaaa", kind: "task", cwd: "/repo" });
   createJob({ id: "task-2026-01-02T00-00-00-bbbbbb", kind: "task", cwd: "/repo" });
+  createJob({ id: "review-2026-01-02T00-00-00-bbbbbb", kind: "review", cwd: "/repo" });
+  createJob({ id: "task-2026-01-03T00-00-00-cccccc", kind: "task", cwd: "/repo" });
+  createJob({ id: "task-2026-01-04T00-00-00-cccccc", kind: "task", cwd: "/repo" });
+  createJob({ id: "task...literal", kind: "task", cwd: "/repo" });
 
   assert.equal(resolveJobId("task-2026-01-01T00-00-00-aaaaaa"), "task-2026-01-01T00-00-00-aaaaaa");
-  assert.equal(resolveJobId("bbbbbb"), "task-2026-01-02T00-00-00-bbbbbb");
+  assert.equal(resolveJobId("task...literal"), "task...literal", "exact full id must win over ellipsis parsing");
+  assert.equal(resolveJobId("aaaaaa"), "task-2026-01-01T00-00-00-aaaaaa");
   assert.equal(resolveJobId("task-2026-01-02"), "task-2026-01-02T00-00-00-bbbbbb");
+  assert.equal(resolveJobId("task\u2026aaaaaa"), "task-2026-01-01T00-00-00-aaaaaa");
+  assert.equal(resolveJobId("task...aaaaaa"), "task-2026-01-01T00-00-00-aaaaaa");
+  assert.equal(resolveJobId("task\u2026bbbbbb"), "task-2026-01-02T00-00-00-bbbbbb");
+  assert.equal(resolveJobId("review\u2026bbbbbb"), "review-2026-01-02T00-00-00-bbbbbb");
+  assert.equal(resolveJobId("task\u2026cccccc"), null, "ambiguous ellipsis short id must not resolve");
+  assert.equal(resolveJobId("bbbbbb"), null, "ambiguous suffix across kinds must not resolve");
   assert.equal(resolveJobId("task-"), null, "ambiguous prefix must not resolve");
+  assert.equal(resolveJobId("..\u2026aaaaaa"), null, "unsafe prefix in short id must be rejected");
   assert.equal(resolveJobId("nope"), null);
   assert.equal(resolveJobId(""), null);
 });

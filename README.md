@@ -137,7 +137,8 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | "Run an adversarial design review with Pi" | `adversarial-review "<focus>"` (read-only) |
 | "Ask Pi to investigate this issue" | `task "<prompt>"` (read-only) |
 | "Ask Pi to apply the fix" | `task "<prompt>" --write` |
-| "Ask Pi to fix the bug and run the tests" | `task "<prompt>" --shell` |
+| "Ask Pi to run a diagnostic script or test command" | `task "<prompt>" --shell` |
+| "Ask Pi to fix the bug and run the tests" | `task "<prompt>" --write --shell` |
 | "Continue the last Pi session" | `task "<prompt>" --resume-last` |
 | "Steer a running Pi task mid-turn" | `steer [job-id] "<instruction>"` |
 | "Queue a follow-up for a running Pi task" | `follow-up [job-id] "<instruction>"` |
@@ -148,15 +149,16 @@ In the `agy` CLI, companion skills are also directly invocable as slash commands
 
 ## Permission model
 
-Because Pi does not include an OS-level sandbox, the runner enforces least-privilege boundaries through Pi's `--tools` allowlist:
+Because Pi does not include an OS-level sandbox, `review` and `adversarial-review` always enforce the strict `--tools read,grep,find,ls` allowlist (blocking extensions, MCP tools, and `codemode` against untrusted diffs). For `task` runs, the runner uses incremental `--tools` plus `--exclude-tools` so your configured extensions, MCP adapters, `tool_search`, and `codemode` remain available; passing `--lean` switches to a strict `--tools` allowlist and disables extensions/MCP:
 
-| Command / preset | Allowed Pi tools |
+| Command / preset | Tool boundaries |
 | --- | --- |
-| `review`, `adversarial-review` | `read,grep,find,ls` (locked; `--write`, `--shell`, and `--tools` are ignored with a warning) |
-| `task` (default) | `read,grep,find,ls` |
-| `task --write` | `read,grep,find,ls,edit,write` (no shell execution) |
-| `task --shell` | `read,grep,find,ls,edit,write,bash,powershell` |
-| `task --tools a,b,c` | Exact custom allowlist, replacing the preset |
+| `review`, `adversarial-review` | Strict allowlist `read,grep,find,ls` (locked; `--write`, `--shell`, and `--tools` are ignored with a warning) |
+| `task` (default) | Read-only built-ins: excludes `edit,write,bash,powershell` (extensions/MCP preserved) |
+| `task --write` | File edits without shell: excludes `bash,powershell` |
+| `task --shell` | Command execution without `edit,write` (note: shell commands still run with OS user privileges) |
+| `task --write --shell` | Full built-in access (`read,grep,find,ls,edit,write,bash,powershell` + extensions/MCP) |
+| `task --tools a,b,c` | Exact custom `--tools` allowlist, replacing the preset |
 
 Key safeguards:
 

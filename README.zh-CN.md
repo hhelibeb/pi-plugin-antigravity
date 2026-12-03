@@ -137,7 +137,8 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | “用 Pi 对当前方案做对抗性设计评审” | `adversarial-review "<关注点>"`（只读） |
 | “让 Pi 排查这个问题” | `task "<提示词>"`（默认只读） |
 | “让 Pi 直接修改文件修复问题” | `task "<提示词>" --write` |
-| “让 Pi 修复并运行测试” | `task "<提示词>" --shell` |
+| “让 Pi 运行排查脚本或测试命令” | `task "<提示词>" --shell` |
+| “让 Pi 修复并运行测试” | `task "<提示词>" --write --shell` |
 | “继续上一次的 Pi 会话” | `task "<提示词>" --resume-last` |
 | “中途给正在运行的 Pi 任务纠偏” | `steer [job-id] "<纠偏指令>"` |
 | “给正在运行的 Pi 任务追加后续步骤” | `follow-up [job-id] "<后续指令>"` |
@@ -148,15 +149,16 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 
 ## 权限与安全模型
 
-由于 Pi 本身不内置操作系统级沙箱，运行器通过 Pi 的 `--tools` 白名单严格限定每次调用的能力边界：
+由于 Pi 本身不内置操作系统级沙箱，`review` 与 `adversarial-review` 始终强制使用严格白名单 `--tools read,grep,find,ls`（针对不受信代码 diff 彻底隔离扩展、MCP 与 `codemode`）。对于 `task`，运行器默认通过增量 `--tools` 配合 `--exclude-tools` 限定内置工具边界，同时保留用户配置的扩展、MCP 适配器、`tool_search` 与 `codemode`；传入 `--lean` 时会切换为严格 `--tools` 白名单并禁用扩展与 MCP：
 
-| 命令 / 预设 | 允许的 Pi 工具 |
+| 命令 / 预设 | 工具边界 |
 | --- | --- |
-| `review`、`adversarial-review` | `read,grep,find,ls`（强制锁定；传入 `--write`/`--shell`/`--tools` 会被忽略并警告） |
-| `task`（默认） | `read,grep,find,ls` |
-| `task --write` | `read,grep,find,ls,edit,write`（禁止执行命令） |
-| `task --shell` | `read,grep,find,ls,edit,write,bash,powershell` |
-| `task --tools a,b,c` | 精确使用自定义工具列表，覆盖预设 |
+| `review`、`adversarial-review` | 严格白名单 `read,grep,find,ls`（强制锁定；传入 `--write`/`--shell`/`--tools` 会被忽略并警告） |
+| `task`（默认） | 只读内置工具：禁用 `edit,write,bash,powershell`（保留扩展/MCP） |
+| `task --write` | 仅文件编辑：禁用 `bash,powershell` |
+| `task --shell` | 命令执行：禁用 `edit,write`（注意：shell 命令本身仍以当前系统用户权限运行） |
+| `task --write --shell` | 完整内置权限（读写 + 命令执行 + 扩展/MCP） |
+| `task --tools a,b,c` | 精确使用自定义 `--tools` 白名单，覆盖预设 |
 
 关键安全保障：
 

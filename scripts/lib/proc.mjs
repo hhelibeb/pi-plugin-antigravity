@@ -24,24 +24,54 @@ export const MAX_ARG_BYTES = (() => {
   return process.platform === "win32" ? 24_000 : 100_000;
 })();
 
-/** Tool presets. `edit` writes files, `shell` also runs commands. */
+/** Strict tool allowlists used with `--lean`, `review`, or `adversarial-review`. */
 export const TOOL_PRESETS = {
   readonly: ["read", "grep", "find", "ls"],
   edit: ["read", "grep", "find", "ls", "edit", "write"],
-  shell: ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"],
+  shell: ["read", "grep", "find", "ls", "bash", "powershell"],
+  full: ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"],
+};
+
+/** Built-in tools excluded per preset when preserving user extensions and MCP tools. */
+export const TOOL_EXCLUDES = {
+  readonly: ["edit", "write", "bash", "powershell"],
+  edit: ["bash", "powershell"],
+  shell: ["edit", "write"],
+  full: [],
 };
 
 const PROBE_TIMEOUT_MS = 15_000;
 
 /**
- * Turn an allowlist of tools into `--tools` argv entries.
- * @param {{ preset?: string, tools?: string[] | null }} o
- * @returns {string[]} ["--tools", "read,grep,..."] or []
+ * Turn a tool preset or explicit allowlist into Pi CLI tool flags.
+ *
+ * - Explicit `--tools` always wins.
+ * - `strict` (used by `review`/`adversarial-review`) and `lean` emit a strict
+ *   `--tools` allowlist so extensions, MCP adapters, and `codemode` cannot be
+ *   activated against untrusted diffs.
+ * - Normal `task` runs emit incremental `--tools +<preset-tools>` plus
+ *   `--exclude-tools` so user-configured extensions, MCP adapters, `tool_search`,
+ *   and `codemode` remain available even if a user's `settings.json` alters
+ *   built-in defaults. Unknown presets fail closed to `readonly`.
+ *
+ * @param {{ preset?: string, tools?: string[] | null, lean?: boolean, strict?: boolean }} o
+ * @returns {string[]}
  */
-export function toolArgs({ preset = "readonly", tools = null } = {}) {
-  const list = tools && tools.length > 0 ? tools : TOOL_PRESETS[preset];
-  if (!list || list.length === 0) return [];
-  return ["--tools", list.join(",")];
+export function toolArgs({ preset = "readonly", tools = null, lean = false, strict = false } = {}) {
+  if (tools && tools.length > 0) {
+    return ["--tools", tools.join(",")];
+  }
+  const safePreset = Object.hasOwn(TOOL_PRESETS, preset) ? preset : "readonly";
+  const allow = TOOL_PRESETS[safePreset];
+  if (lean || strict) {
+    return ["--tools", allow.join(",")];
+  }
+  const excludes = TOOL_EXCLUDES[safePreset];
+  const args = ["--tools", allow.map((name) => `+${name}`).join(",")];
+  if (excludes.length > 0) {
+    args.push("--exclude-tools", excludes.join(","));
+  }
+  return args;
 }
 
 /**
@@ -296,7 +326,8 @@ export function resolveDefaultModel() {
  * @param {string} [o.preset]
  * @param {string[] | null} [o.tools]
  * @param {string | null} [o.sessionId]
- * @param {boolean} [o.lean] drop extensions/MCP/skills discovery
+ * @param {boolean} [o.lean] drop extensions/MCP/skills discovery and use strict allowlist
+ * @param {boolean} [o.strict] force strict `--tools` allowlist (e.g. for read-only reviews)
  * @param {boolean} [o.projectTrust] pass --approve (true) or --no-approve (false)
  * @returns {string[]}
  */
@@ -304,7 +335,7 @@ export function buildPiArgs(o) {
   const mode = o.mode === "rpc" ? "rpc" : "json";
   const args = mode === "rpc" ? ["--mode", "rpc"] : ["--mode", "json", "-p"];
 
-  args.push(...toolArgs({ preset: o.preset, tools: o.tools }));
+  args.push(...toolArgs({ preset: o.preset, tools: o.tools, lean: Boolean(o.lean), strict: Boolean(o.strict) }));
 
   if (o.model) args.push("--model", o.model);
   if (o.thinking) args.push("--thinking", o.thinking);
@@ -422,6 +453,7 @@ export function createRunState() {
     settled: false,
     contextUsage: null,
     errors: [],
+    toolErrors: [],
     usage: emptyUsage(),
     currentTurnUsage: null,
   };
@@ -531,7 +563,7 @@ export function applyEvent(state, event, nowMs = Date.now()) {
       return null;
 
     case "tool_execution_end": {
-      if (event.isError) state.errors.push(`${event.toolName || "tool"} failed`);
+      if (event.isError) state.toolErrors.push(`${event.toolName || "tool"} failed`);
       if (
         state.activeTool &&
         (!event.toolCallId || !state.activeTool.id || state.activeTool.id === event.toolCallId)
@@ -846,8 +878,8 @@ export function runPi({
     function handleLine(line) {
       const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
       if (!clean.trim()) return;
-      if (rawStream) rawStream.write(`${clean}\n`);
       const event = parseEvent(clean);
+      if (rawStream && shouldWriteRawLog(event)) rawStream.write(`${clean}\n`);
       if (!event) {
         rawAll += `${clean}\n`;
         return;
@@ -893,7 +925,32 @@ export function runPi({
 }
 
 const BLOCKING_EXTENSION_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
+const NOISY_EXTENSION_UI_METHODS = new Set([
+  "setStatus",
+  "setWidget",
+  "setTitle",
+  "setFooter",
+  "setHeader",
+  "setWorkingMessage",
+]);
 const RPC_SHUTDOWN_GRACE_MS = 5_000;
+
+/**
+ * Filter high-frequency headless TUI decoration events (e.g. per-token `setStatus`
+ * ticks) out of `pi.log` so long runs do not bloat logs to tens of megabytes.
+ * Set `PI_SUBAGENT_LOG_UI=1` to preserve every raw UI event for debugging.
+ *
+ * @param {object | null} event
+ * @returns {boolean}
+ */
+export function shouldWriteRawLog(event) {
+  if (!event) return true;
+  if (process.env.PI_SUBAGENT_LOG_UI === "1") return true;
+  if (event.type === "extension_ui_request" && NOISY_EXTENSION_UI_METHODS.has(event.method)) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * Run `pi` in `--mode rpc`, sending the initial prompt over stdin and exposing
@@ -1241,8 +1298,8 @@ export function runPiRpc({
     function handleLine(line) {
       const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
       if (!clean.trim()) return;
-      if (rawStream) rawStream.write(`${clean}\n`);
       const event = parseEvent(clean);
+      if (rawStream && shouldWriteRawLog(event)) rawStream.write(`${clean}\n`);
       if (!event) {
         rawAll += `${clean}\n`;
         return;

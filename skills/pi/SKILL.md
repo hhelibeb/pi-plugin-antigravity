@@ -28,7 +28,8 @@ Resolve the script path once per session and reuse it:
 | Adversarial design review | `node "$RUNNER" adversarial-review [focus]` |
 | Delegate a read-only task | `node "$RUNNER" task "<prompt>"` |
 | Delegate a task that edits files | `node "$RUNNER" task "<prompt>" --write` |
-| Delegate a task that runs commands or tests | `node "$RUNNER" task "<prompt>" --shell` |
+| Delegate a task that runs shell commands (without `edit,write`) | `node "$RUNNER" task "<prompt>" --shell` |
+| Delegate a task that edits files and runs commands/tests | `node "$RUNNER" task "<prompt>" --write --shell` |
 | Continue the previous Pi session in this directory | add `--resume-last` |
 | Steer a running Pi job mid-turn | `node "$RUNNER" steer [job-id] "<instruction>"` |
 | Queue a follow-up for a running Pi job | `node "$RUNNER" follow-up [job-id] "<instruction>"` |
@@ -50,8 +51,8 @@ Resolve the script path once per session and reuse it:
 - **Return Pi's output verbatim**: Present Pi's review or answer directly without rewriting, summarizing away details, or re-doing its work.
 - **One runner call per request**: Let `pi-runner.mjs` handle git scoping, prompt sizing, and output capture instead of pre-reading files for Pi.
 - **Least-privilege tool access**:
-  - `review` and `adversarial-review` are locked to `read,grep,find,ls` (`--write`, `--shell`, and `--tools` are ignored with a warning).
-  - `task` defaults to read-only. Pass `--write` only when file edits are requested and `--shell` only when command execution is expected.
+  - `review` and `adversarial-review` are locked to the strict `read,grep,find,ls` allowlist (`--write`, `--shell`, and `--tools` are ignored with a warning).
+  - `task` defaults to read-only built-in tools (while keeping configured extensions and MCP tools available). Pass `--write` for file edits, `--shell` for command execution (without `edit,write`), or `--write --shell` for both.
   - Do not pass custom `--tools` lists to widen access beyond these presets.
 - **Strict flags**: Only use documented options. Unknown flags or missing values exit with code `2`.
 - **Setup errors**: If `setup` reports Pi missing, unconfigured, or unauthenticated, surface its `Next step` message and stop instead of retrying.
