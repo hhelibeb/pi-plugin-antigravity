@@ -269,8 +269,22 @@ export function newestJob(o = {}) {
 export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
   if (meta.status !== "running" && meta.status !== "starting") return meta;
 
+  /**
+   * `meta` may be a stale snapshot: the worker can write its terminal state
+   * between our read and this check. Re-read before overwriting and keep the
+   * on-disk terminal record (exitCode, sessionId, usage) if there is one.
+   */
+  const adoptTerminalFromDisk = () => {
+    const latest = readMeta(meta.id);
+    if (!latest || !TERMINAL_STATES.includes(latest.status)) return false;
+    for (const key of Object.keys(meta)) delete meta[key];
+    Object.assign(meta, latest);
+    return true;
+  };
+
   if (meta.pid) {
     if (!pidAlive(meta.pid)) {
+      if (adoptTerminalFromDisk()) return meta;
       meta.status = "failed";
       meta.phase = "process exited without reporting completion";
       meta.finishedAt = meta.finishedAt || new Date().toISOString();
@@ -283,6 +297,7 @@ export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
 
   const stamp = Date.parse(meta.updatedAt || meta.createdAt);
   if (!Number.isFinite(stamp) || Date.now() - stamp > staleNoPidMs) {
+    if (adoptTerminalFromDisk()) return meta;
     meta.status = "failed";
     meta.phase = "failed before process started";
     meta.finishedAt = meta.finishedAt || new Date().toISOString();
@@ -381,6 +396,9 @@ export function liveStats(id) {
   return { toolCalls, lastTool };
 }
 
+/** Minimum length for a unique prefix/suffix reference (full ids and `a…b` short ids are exempt). */
+const MIN_PARTIAL_JOB_ID_LENGTH = 4;
+
 /**
  * Resolve a user-supplied job reference: a full id, a short display id
  * (`prefix\u2026suffix` or `prefix...suffix`), a unique prefix, or a unique suffix.
@@ -421,10 +439,13 @@ export function resolveJobId(reference) {
 
   if (!isSafeJobId(value)) return null;
 
+  // Too-short fragments ("a", "task") match far too many jobs by accident.
+  if (value.length < MIN_PARTIAL_JOB_ID_LENGTH) return null;
+
   const lowercase = value.toLowerCase();
   const matches = validJobs.filter((name) => {
     const lowered = name.toLowerCase();
-    return lowered.startsWith(lowercase) || lowered.endsWith(lowercase) || lowered.includes(lowercase);
+    return lowered.startsWith(lowercase) || lowered.endsWith(lowercase);
   });
 
   return matches.length === 1 ? matches[0] : null;

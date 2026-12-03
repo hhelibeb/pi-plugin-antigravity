@@ -20,8 +20,8 @@ import {
   buildPiArgs,
   effectiveUsage,
   isHighSignalEvent,
-  killTree,
   killTreeWithEscalation,
+  killTreeAndWait,
   probeSetup,
   runPi,
   runPiRpc,
@@ -35,6 +35,7 @@ import {
   defaultStallWarnMs,
   hasActiveControl,
   jobsRoot,
+  isSafeJobId,
   liveStats,
   listJobs,
   newJobId,
@@ -568,10 +569,17 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
   const text = result.state.text || "";
   const outcome = terminalOutcome(result);
 
+  let outputFileError = null;
   if (resolvedOutputFile && text.trim()) {
-    fs.mkdirSync(path.dirname(resolvedOutputFile), { recursive: true });
-    fs.writeFileSync(resolvedOutputFile, text);
-    warn(`output written to ${resolvedOutputFile}`);
+    try {
+      fs.mkdirSync(path.dirname(resolvedOutputFile), { recursive: true });
+      fs.writeFileSync(resolvedOutputFile, text);
+      warn(`output written to ${resolvedOutputFile}`);
+    } catch (error) {
+      // Never let an unwritable --output path skip the terminal job-state update below.
+      outputFileError = `could not write --output file ${resolvedOutputFile}: ${error.message}`;
+      warn(outputFileError);
+    }
   }
 
   // Record terminal job state (best-effort).
@@ -629,6 +637,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
           errors: result.state.errors,
           toolErrors: result.state.toolErrors,
+          ...(outputFileError ? { outputFileError } : {}),
           text,
           stderr: result.stderr || null,
         },
@@ -1058,7 +1067,7 @@ function cmdResult(rest, flags, cwd) {
   return meta.status === "finished" ? 0 : 1;
 }
 
-function cmdCancel(rest, cwd) {
+async function cmdCancel(rest, cwd) {
   const { id, error } = resolveReference(rest[0]);
   if (error) {
     warn(`${error} — nothing cancelled`);
@@ -1077,10 +1086,12 @@ function cmdCancel(rest, cwd) {
   }
 
   const live = liveStats(meta.id);
-  killTree(meta.pid);
-  if (meta.childPid && meta.childPid !== meta.pid) {
-    killTree(meta.childPid);
-  }
+  // SIGTERM first, SIGKILL after a grace period on POSIX, so a Pi (or child)
+  // that ignores SIGTERM cannot keep running orphaned in the background.
+  await Promise.all([
+    killTreeAndWait(meta.pid),
+    meta.childPid && meta.childPid !== meta.pid ? killTreeAndWait(meta.childPid) : Promise.resolve(),
+  ]);
   removeControlFile(meta.id);
   updateMeta(meta.id, {
     status: "cancelled",
@@ -1133,6 +1144,7 @@ function readStdinText() {
 }
 
 const JOB_ID_PREFIX_RE = /^(?:task|review|adversarial-review)(?:-\d{4}-|\u2026|\.\.\.)/;
+const BARE_JOB_SUFFIX_RE = /^[0-9a-f]{6}$/i;
 
 /**
  * Resolve target running job and optional message for `steer`, `follow-up`, and `abort`.
@@ -1159,12 +1171,26 @@ async function resolveControlTarget(rest, flags, cwd, { needsMessage = false } =
     }
     messageTokens = [];
   } else if (rest.length >= 2) {
-    const matched = resolveJobId(rest[0]);
-    if (matched) {
+    // Only treat the first word as a job reference when it LOOKS like one;
+    // otherwise `steer review the auth flow` would swallow "review".
+    const first = rest[0];
+    if (isSafeJobId(first) && readMeta(first)) {
+      id = first;
+      messageTokens = rest.slice(1);
+    } else if (JOB_ID_PREFIX_RE.test(first)) {
+      const matched = resolveJobId(first);
+      if (!matched) return { error: `no job matches "${first}" (try \`status --all\`)` };
       id = matched;
       messageTokens = rest.slice(1);
-    } else if (JOB_ID_PREFIX_RE.test(rest[0])) {
-      return { error: `no job matches "${rest[0]}" (try \`status --all\`)` };
+    } else if (BARE_JOB_SUFFIX_RE.test(first)) {
+      // A bare 6-hex suffix could also be an ordinary word ("decade"); accept it
+      // only when it identifies exactly one *live* job.
+      const matched = resolveJobId(first);
+      const candidate = matched ? readMeta(matched) : null;
+      if (candidate && (candidate.status === "running" || candidate.status === "starting")) {
+        id = matched;
+        messageTokens = rest.slice(1);
+      }
     }
   }
 
@@ -1295,6 +1321,9 @@ async function runJob(id) {
 
   const target = paths(id);
   const logStream = fs.createWriteStream(target.log, { flags: "a" });
+  logStream.on("error", () => {
+    /* best effort log stream (disk full / directory removed must not crash the worker) */
+  });
   updateMeta(id, { status: "running", phase: "starting", pid: process.pid, startedAt: new Date().toISOString() });
 
   // `args` lives in argv.json (older jobs still carry it inside meta).
@@ -1372,8 +1401,13 @@ async function runJob(id) {
     const text = result.state.text || "";
     fs.writeFileSync(target.output, text);
     if (meta.outputFile && text.trim()) {
-      fs.mkdirSync(path.dirname(meta.outputFile), { recursive: true });
-      fs.writeFileSync(meta.outputFile, text);
+      try {
+        fs.mkdirSync(path.dirname(meta.outputFile), { recursive: true });
+        fs.writeFileSync(meta.outputFile, text);
+      } catch (error) {
+        // An unwritable --output path must not turn a completed run into "failed".
+        updateMeta(id, { outputFileError: `could not write --output file ${meta.outputFile}: ${error.message}` });
+      }
     }
 
     // Re-read before writing terminal status so an external `cancel` is never overwritten.

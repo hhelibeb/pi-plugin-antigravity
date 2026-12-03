@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 import { parseArgv } from "../scripts/pi-runner.mjs";
@@ -10,9 +11,12 @@ import {
   TOOL_PRESETS,
   applyEvent,
   buildPiArgs,
+  buildSpawnSpec,
   createRunState,
   effectiveUsage,
+  killTreeAndWait,
   parseEvent,
+  pidAlive,
   quoteCmdArg,
   resolveNpmShimCli,
   shouldWriteRawLog,
@@ -248,6 +252,55 @@ test("buildPiArgs maps trust, lean and session options", () => {
   assert.ok(args.includes("--thinking"));
 });
 
+test("buildPiArgs strict (read-only review) drops extensions, MCP, skills and prompt templates", () => {
+  const strict = buildPiArgs({ prompt: "x", preset: "readonly", strict: true });
+  for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]) {
+    assert.ok(strict.includes(flag), `strict must pass ${flag}`);
+  }
+  assert.deepEqual(strict.slice(strict.indexOf("--tools"), strict.indexOf("--tools") + 2), ["--tools", "read,grep,find,ls"]);
+
+  // Plain task runs keep extensions and MCP available.
+  const plain = buildPiArgs({ prompt: "x", preset: "readonly" });
+  for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]) {
+    assert.ok(!plain.includes(flag), `plain task must not pass ${flag}`);
+  }
+});
+test("buildSpawnSpec keeps the cmd shim path quoted so paths with spaces survive", () => {
+  const spec = buildSpawnSpec({ cmd: "C:\\Users\\John Doe\\bin\\pi.cmd", prefix: [], cmdShim: true }, ["hello world", "a&b"]);
+  const line = spec.args[3];
+  assert.ok(line.startsWith('""C:\\Users\\John Doe\\bin\\pi.cmd" '), line);
+  assert.ok(!line.includes('^"C:'), "the executable must not be caret-escaped");
+  assert.ok(line.includes("^&"), "argument metacharacters stay escaped");
+  assert.equal(spec.windowsVerbatimArguments, true);
+});
+
+test("cmd shim in a directory with spaces actually runs (Windows)", { skip: process.platform !== "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi plugin space "));
+  try {
+    const shim = path.join(dir, "echo args.cmd");
+    fs.writeFileSync(shim, "@echo off\r\necho ARGS:%*\r\n");
+    const spec = buildSpawnSpec({ cmd: shim, prefix: [], cmdShim: true }, ["hello world", "a&echo INJECTED"]);
+    const res = spawnSync(spec.cmd, spec.args, { encoding: "utf8", windowsHide: true, windowsVerbatimArguments: true });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /ARGS:.*hello world/);
+    assert.match(res.stdout, /a&echo INJECTED/, "metacharacters must reach the shim literally");
+    assert.doesNotMatch(res.stdout, /^INJECTED\s*$/m, "the injected command must not execute");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("killTreeAndWait escalates to SIGKILL when the process ignores SIGTERM (POSIX)", { skip: process.platform === "win32" }, async () => {
+  const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await killTreeAndWait(child.pid, 400);
+  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("pi stub survived cancel")), 3000))]);
+  assert.equal(pidAlive(child.pid), false);
+});
 test("parseEvent ignores non-JSON and untyped lines", () => {
   assert.equal(parseEvent("plain text"), null);
   assert.equal(parseEvent('{"no":"type"}'), null);

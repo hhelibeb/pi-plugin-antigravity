@@ -11,6 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildCmdShimCommandLine } from "./lib/proc.mjs";
+
 const SELF = fileURLToPath(import.meta.url);
 const ROOT_DIR = path.resolve(path.dirname(SELF), "..");
 
@@ -244,9 +246,7 @@ export function resolveAgy(env = process.env) {
 
 function runAgy(resolved, args) {
   if (resolved.cmdShim) {
-    const quoted = [resolved.cmd, ...resolved.prefix, ...args]
-      .map((part) => `"${String(part).replace(/"/g, '""')}"`)
-      .join(" ");
+    const quoted = buildCmdShimCommandLine(resolved.cmd, [...resolved.prefix, ...args]);
     return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${quoted}"`], {
       encoding: "utf8",
       windowsHide: true,

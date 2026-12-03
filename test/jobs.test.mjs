@@ -115,6 +115,54 @@ test("reconcile marks stale pid:null starting zombie jobs as failed", () => {
   assert.equal(fresh.status, "starting");
 });
 
+test("reconcile keeps a terminal record the worker wrote after the caller read a stale running snapshot", () => {
+  createJob({ id: "task-toctou", kind: "task", cwd: "/repo", status: "running", pid: 999_999_999 });
+  const stale = readMeta("task-toctou");
+  assert.equal(stale.status, "running");
+
+  // Worker finishes and exits between the caller's read and reconcile().
+  updateMeta("task-toctou", {
+    status: "finished",
+    exitCode: 0,
+    sessionId: "sess-ok",
+    usage: { totalTokens: 42 },
+    finishedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  const result = reconcile(stale);
+  assert.equal(result.status, "finished");
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.sessionId, "sess-ok");
+  assert.deepEqual(result.usage, { totalTokens: 42 });
+
+  const onDisk = readMeta("task-toctou");
+  assert.equal(onDisk.status, "finished");
+  assert.equal(onDisk.exitCode, 0);
+  assert.equal(onDisk.sessionId, "sess-ok");
+  assert.notEqual(onDisk.phase, "process exited without reporting completion");
+});
+
+test("reconcile does not overwrite a terminal record in the stale no-pid branch", () => {
+  const old = "2020-01-01T00:00:00.000Z";
+  createJob({ id: "task-toctou-nopid", kind: "task", cwd: "/repo", status: "starting", pid: null });
+  const stale = { ...readMeta("task-toctou-nopid"), createdAt: old, updatedAt: old };
+  updateMeta("task-toctou-nopid", { status: "finished", exitCode: 0, sessionId: "sess-np" });
+
+  const result = reconcile(stale);
+  assert.equal(result.status, "finished");
+  assert.equal(readMeta("task-toctou-nopid").sessionId, "sess-np");
+});
+test("resolveJobId ignores arbitrary substrings and too-short fragments", () => {
+  createJob({ id: "task-2026-05-05T00-00-00-abcdef", kind: "task", cwd: "/repo" });
+  createJob({ id: "review-2026-06-06T00-00-00-123456", kind: "review", cwd: "/repo" });
+
+  assert.equal(resolveJobId("2026-05"), null, "mid-id substring must not resolve");
+  assert.equal(resolveJobId("00-00-00-abc"), null, "mid-id substring must not resolve");
+  assert.equal(resolveJobId("a"), null, "one-letter fragment must not resolve");
+  assert.equal(resolveJobId("abc"), null, "fragments shorter than 4 chars must not resolve");
+  assert.equal(resolveJobId("review"), "review-2026-06-06T00-00-00-123456", "a unique prefix still resolves");
+  assert.equal(resolveJobId("abcdef"), "task-2026-05-05T00-00-00-abcdef", "a unique suffix still resolves");
+});
 test("newestJob filters by directory and status", () => {
   createJob({ id: "a-old", kind: "task", cwd: "/repo" });
   updateMeta("a-old", { createdAt: "2020-01-01T00:00:00.000Z", status: "finished" });

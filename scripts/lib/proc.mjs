@@ -169,15 +169,31 @@ export function quoteCmdArg(arg) {
 }
 
 /**
+ * Build the inner command line for `cmd.exe /d /s /c "<line>"`.
+ *
+ * The executable path is wrapped in plain double quotes (a Windows path cannot
+ * contain `"`), because a caret-escaped quote (`^"`) does NOT delimit a path
+ * for cmd.exe and would truncate it at the first space. Arguments go through
+ * `quoteCmdArg` so metacharacters stay literal.
+ * @param {string} cmd
+ * @param {string[]} args
+ * @returns {string}
+ */
+export function buildCmdShimCommandLine(cmd, args) {
+  const exe = `"${String(cmd).replace(/"/g, "")}"`;
+  return [exe, ...args.map(quoteCmdArg)].join(" ");
+}
+
+/**
  * Build the final `{ cmd, args, windowsVerbatimArguments }` tuple for spawn/spawnSync.
  * @param {ReturnType<typeof resolvePi>} resolved
  * @param {string[]} args
  */
-function buildSpawnSpec(resolved, args) {
+export function buildSpawnSpec(resolved, args) {
   const fullArgs = [...resolved.prefix, ...args];
   if (resolved.cmdShim) {
     const comspec = process.env.ComSpec || "cmd.exe";
-    const line = [resolved.cmd, ...fullArgs].map(quoteCmdArg).join(" ");
+    const line = buildCmdShimCommandLine(resolved.cmd, fullArgs);
     return {
       cmd: comspec,
       args: ["/d", "/s", "/c", `"${line}"`],
@@ -327,7 +343,7 @@ export function resolveDefaultModel() {
  * @param {string[] | null} [o.tools]
  * @param {string | null} [o.sessionId]
  * @param {boolean} [o.lean] drop extensions/MCP/skills discovery and use strict allowlist
- * @param {boolean} [o.strict] force strict `--tools` allowlist (e.g. for read-only reviews)
+ * @param {boolean} [o.strict] force strict `--tools` allowlist and drop extensions/MCP/skills/prompt templates (read-only reviews of untrusted diffs)
  * @param {boolean} [o.projectTrust] pass --approve (true) or --no-approve (false)
  * @returns {string[]}
  */
@@ -340,7 +356,9 @@ export function buildPiArgs(o) {
   if (o.model) args.push("--model", o.model);
   if (o.thinking) args.push("--thinking", o.thinking);
   if (o.sessionId) args.push("--session-id", o.sessionId);
-  if (o.lean) args.push("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates");
+  // `strict` (read-only reviews of untrusted diffs) must also drop every
+  // repo-controlled code/config source, not just tighten the tool allowlist.
+  if (o.lean || o.strict) args.push("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates");
   if (o.projectTrust === true) args.push("--approve");
   if (o.projectTrust === false) args.push("--no-approve");
 
@@ -1155,6 +1173,16 @@ export function runPiRpc({
       beginOrderlyShutdown();
     };
 
+    // A successful steer/follow_up normally starts or queues another turn, so an
+    // earlier `agent_settled` no longer describes the run. `disposition: "handled"`
+    // means an extension consumed the message: no new turn (and no new
+    // agent_settled) will follow, so the pending shutdown must still happen.
+    const acceptedNewWork = (res) => {
+      if (res?.data?.disposition === "handled") return;
+      state.settled = false;
+      pendingShutdownCheck = false;
+    };
+
     const controller = {
       isActive: () => !closed && !shuttingDown && !state.settled,
 
@@ -1168,6 +1196,7 @@ export function runPiRpc({
         try {
           const res = await sendCommand({ type: "steer", message: text });
           if (!res.success) return { ok: false, error: res.error || "steer rejected by pi" };
+          acceptedNewWork(res);
           state.steersSent += 1;
           if (progressStream) progressStream.write(`\u21b3 steer: ${oneLine(text, 80)}\n`);
           recordControlEvent("steer", text);
@@ -1193,6 +1222,7 @@ export function runPiRpc({
         try {
           const res = await sendCommand({ type: "follow_up", message: text });
           if (!res.success) return { ok: false, error: res.error || "follow_up rejected by pi" };
+          acceptedNewWork(res);
           state.followUpsSent += 1;
           if (progressStream) progressStream.write(`\u21b3 follow-up: ${oneLine(text, 80)}\n`);
           recordControlEvent("follow_up", text);
@@ -1224,13 +1254,21 @@ export function runPiRpc({
             const cq = await sendCommand({ type: "clear_queue" }).catch(() => null);
             if (cq?.success) cleared = cq.data ?? null;
           }
+          const priorAbortRequested = abortRequested;
           abortRequested = true;
-          const res = await sendCommand({ type: "abort" }, { commandTimeoutMs: 20_000 });
-          if (!res.success) return { ok: false, error: res.error || "abort rejected by pi" };
-          state.aborted = true;
-          if (progressStream) progressStream.write("\u21b3 abort requested\n");
-          recordControlEvent("abort");
-          return { ok: true, data: { aborted: true, cleared } };
+          let abortAccepted = false;
+          try {
+            const res = await sendCommand({ type: "abort" }, { commandTimeoutMs: 20_000 });
+            if (!res.success) return { ok: false, error: res.error || "abort rejected by pi" };
+            abortAccepted = true;
+            state.aborted = true;
+            if (progressStream) progressStream.write("\u21b3 abort requested\n");
+            recordControlEvent("abort");
+            return { ok: true, data: { aborted: true, cleared } };
+          } finally {
+            // A rejected/timed-out abort must not force exit code 130 on a run that finishes normally.
+            if (!abortAccepted) abortRequested = priorAbortRequested;
+          }
         } catch (error) {
           return { ok: false, error: error.message };
         } finally {
@@ -1553,6 +1591,36 @@ export function killTreeWithEscalation(pid, graceMs = 3000) {
   }, graceMs);
   if (typeof timer.unref === "function") timer.unref();
   return () => clearTimeout(timer);
+}
+
+/**
+ * SIGTERM a process tree, then (POSIX) poll until it exits and escalate to
+ * SIGKILL after `graceMs`. Unlike `killTreeWithEscalation` this is awaitable, so
+ * short-lived CLI commands (`cancel`) can finish the escalation before exiting.
+ * @param {number | null | undefined} pid
+ * @param {number} [graceMs]
+ * @returns {Promise<void>}
+ */
+export async function killTreeAndWait(pid, graceMs = 3000) {
+  if (!pid) return;
+  killTree(pid, "SIGTERM");
+  if (process.platform === "win32") return; // taskkill /t /f is already forceful
+  // The group leader may exit on SIGTERM while a SIGTERM-ignoring descendant in
+  // the same process group survives, so consider the whole group, not just the leader.
+  const treeAlive = () => {
+    if (pidAlive(pid)) return true;
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const deadline = Date.now() + graceMs;
+  while (treeAlive() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (treeAlive()) killTree(pid, "SIGKILL");
 }
 
 /** Check whether a pid is still alive. */

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Read-only isolation for reviews**: eview / dversarial-review now also pass `--no-extensions --no-mcp --no-skills --no-prompt-templates`, matching the documented guarantee for untrusted diffs.
+- **Follow-up / steer shutdown race**: a follow-up or steer accepted right after `agent_settled` no longer shuts the run down; a message consumed by an extension (`disposition: "handled"`) still lets the run finish.
+- **Job state races**: `reconcile` re-reads `meta.json` before marking a job failed, so a job that just finished keeps its exit code, session and usage.
+- **Job id resolution**: dropped arbitrary substring matching and short fragments; `steer` / `follow-up` only treat the first word as a job id when it looks like one (or is a 6-hex suffix of a live job).
+- **Windows**: `.cmd` shim paths with spaces are no longer caret-escaped; the installer shares the same command-line builder.
+- **Abort**: a rejected or timed-out `abort` no longer forces exit code 130 / `cancelled` on a run that finishes normally.
+- **Robustness**: unwritable `--output` (foreground and background) no longer breaks job state; background log stream has an error handler; `cancel` escalates to SIGKILL on POSIX.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
