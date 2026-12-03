@@ -7,15 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-03
+
 ### Fixed
 
-- **Read-only isolation for reviews**: `review` / `adversarial-review` now also pass `--no-extensions --no-mcp --no-skills --no-prompt-templates`, matching the documented guarantee for untrusted diffs.
-- **Follow-up / steer shutdown race**: a follow-up or steer accepted right after `agent_settled` no longer shuts the run down; a message consumed by an extension (`disposition: "handled"`) still lets the run finish.
-- **Job state races**: `reconcile` re-reads `meta.json` before marking a job failed, so a job that just finished keeps its exit code, session and usage.
-- **Job id resolution**: dropped arbitrary substring matching and short fragments; `steer` / `follow-up` only treat the first word as a job id when it looks like one (or is a 6-hex suffix of a live job).
-- **Windows**: `.cmd` shim paths with spaces are no longer caret-escaped; the installer shares the same command-line builder.
-- **Abort**: a rejected or timed-out `abort` no longer forces exit code 130 / `cancelled` on a run that finishes normally.
-- **Robustness**: unwritable `--output` (foreground and background) no longer breaks job state; background log stream has an error handler; `cancel` escalates to SIGKILL on POSIX.
+- **Strict isolation for code reviews**: `review` and `adversarial-review` now explicitly disable Pi extensions, MCP servers, skills, and prompt templates in addition to enforcing the read-only tool allowlist, matching the documented isolation guarantee for untrusted diffs (`34f1ced`).
+- **More reliable mid-run `steer`, `follow-up`, and `abort`**: Fixed shutdown races when sending `steer` or `follow-up` right as a turn finishes (including fast follow-up turns and extension-handled messages), and stopped rejected or timed-out `abort` requests from forcing exit code `130` / `cancelled` on runs that finish normally (`34f1ced`, `a0dac7d`).
+- **Stricter job ID matching**: Dropped overly broad substring and short-fragment matching when resolving job IDs. `steer` and `follow-up` no longer swallow ordinary leading words (such as `review` or 6-letter hex words matching finished or stale jobs) as job references unless they uniquely identify a live job (`34f1ced`, `a0dac7d`).
+- **Safer job status & cancellation**: `status` no longer overwrites a job that just finished cleanly as `failed` (preserving exit code, session ID, and usage); `cancel` now escalates to `SIGKILL` on Linux/macOS when a job or its child process group ignores `SIGTERM` (`34f1ced`, `a0dac7d`).
+- **Windows `.cmd` shim compatibility**: Fixed launching `pi.cmd` and `agy.cmd` shims located in directories with spaces while keeping command-line metacharacter escaping intact (`34f1ced`, `a0dac7d`).
+- **Resilient `--output` and background logging**: An unwritable `--output` path no longer leaves a job stuck or marked failed—the run still finishes cleanly while surfacing the write warning in `status`, `result`, and `--json` output; background log stream errors no longer crash the worker (`34f1ced`, `a0dac7d`).
 
 ## [0.2.0] - 2026-12-03
 

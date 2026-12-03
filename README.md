@@ -57,8 +57,8 @@ This package is distributed directly through **GitHub** (no npmjs account or Git
 npx github:hhelibeb/pi-plugin-antigravity
 
 # Pin a specific release tag or SemVer range
-npx github:hhelibeb/pi-plugin-antigravity#v0.2.0
-npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.0"
+npx github:hhelibeb/pi-plugin-antigravity#v0.2.1
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.1"
 ```
 
 The installer automatically uses `agy plugin install` when the `agy` CLI is available, and falls back to copying a clean plugin bundle into `~/.gemini/config/plugins/pi`.
@@ -80,11 +80,11 @@ You can also install globally with `npm` (or directly from a GitHub Release `.tg
 
 ```bash
 # Install via GitHub shorthand (exposes both `pi-plugin-antigravity` and `pi-runner`)
-npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.0
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.1
 pi-plugin-antigravity
 
 # Or install directly from a GitHub Release tarball (no Git required)
-npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.0/pi-plugin-antigravity-0.2.0.tgz
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.1/pi-plugin-antigravity-0.2.1.tgz
 pi-plugin-antigravity
 ```
 

@@ -57,8 +57,8 @@ flowchart LR
 npx github:hhelibeb/pi-plugin-antigravity
 
 # 指定版本 Tag 或 SemVer 范围
-npx github:hhelibeb/pi-plugin-antigravity#v0.2.0
-npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.0"
+npx github:hhelibeb/pi-plugin-antigravity#v0.2.1
+npx "github:hhelibeb/pi-plugin-antigravity#semver:^0.2.1"
 ```
 
 安装脚本在检测到 `agy` CLI 时会自动调用 `agy plugin install`，未检测到时则自动回退到将干净的插件文件复制到 `~/.gemini/config/plugins/pi`。
@@ -80,11 +80,11 @@ npx github:hhelibeb/pi-plugin-antigravity uninstall
 
 ```bash
 # 通过 GitHub 短路径全局安装（同时提供 `pi-plugin-antigravity` 与 `pi-runner` 命令）
-npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.0
+npm install -g github:hhelibeb/pi-plugin-antigravity#v0.2.1
 pi-plugin-antigravity
 
 # 或直接安装 GitHub Release 发布的 .tgz 包（无需 Git）
-npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.0/pi-plugin-antigravity-0.2.0.tgz
+npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/download/v0.2.1/pi-plugin-antigravity-0.2.1.tgz
 pi-plugin-antigravity
 ```
 
