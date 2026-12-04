@@ -324,13 +324,15 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
       );
       if (tools) {
         const isModifierList = tools.every((entry) => entry.startsWith("+") || entry.startsWith("-"));
+        const hadExcludeRead = tools.includes("-read");
+        const cleaned = hadExcludeRead ? tools.filter((entry) => entry !== "-read") : tools;
         if (isModifierList) {
-          if (!tools.includes("+read")) {
-            tools = ["+read", ...tools.filter((entry) => entry !== "-read")];
+          if (!cleaned.includes("+read") || hadExcludeRead) {
+            tools = cleaned.includes("+read") ? cleaned : ["+read", ...cleaned];
             warn('oversized prompt requires file reading — adding "+read" to --tools');
           }
-        } else if (!tools.includes("read")) {
-          tools = ["read", ...tools];
+        } else if (!cleaned.includes("read") || hadExcludeRead) {
+          tools = cleaned.includes("read") ? cleaned : ["read", ...cleaned];
           warn('oversized prompt requires file reading — adding "read" to --tools');
         }
       }

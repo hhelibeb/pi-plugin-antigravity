@@ -1477,15 +1477,27 @@ test("recovered tool error does not print a false failure on exit 0, and setStat
   }
 });
 
-test("oversized json-mode prompt with modifier-only --tools adds +read instead of an invalid mixed list", () => {
+test("oversized json-mode prompt strips -read and ensures read/ +read across mixed and modifier --tools lists", () => {
   const box = sandbox();
   try {
     const bigPrompt = "x".repeat(4000);
-    const res = box.run(["task", "--mode", "json", "--tools", "+codemode,-read", bigPrompt], {
+    const res1 = box.run(["task", "--mode", "json", "--tools", "+codemode,-read", bigPrompt], {
       PI_SUBAGENT_MAX_ARG_BYTES: "500",
     });
-    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res1.status, 0, res1.stderr);
     assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+codemode");
+
+    const res2 = box.run(["task", "--mode", "json", "--tools", "+read,-read", bigPrompt], {
+      PI_SUBAGENT_MAX_ARG_BYTES: "500",
+    });
+    assert.equal(res2.status, 0, res2.stderr);
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "+read");
+
+    const res3 = box.run(["task", "--mode", "json", "--tools", "bash,-read", bigPrompt], {
+      PI_SUBAGENT_MAX_ARG_BYTES: "500",
+    });
+    assert.equal(res3.status, 0, res3.stderr);
+    assert.equal(toolsOf(box.stubArgv().at(-1)), "read,bash");
   } finally {
     box.cleanup();
   }
