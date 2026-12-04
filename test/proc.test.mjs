@@ -252,11 +252,12 @@ test("buildPiArgs maps trust, lean and session options", () => {
   assert.ok(args.includes("--thinking"));
 });
 
-test("buildPiArgs strict (read-only review) drops extensions, MCP, skills and prompt templates", () => {
-  const strict = buildPiArgs({ prompt: "x", preset: "readonly", strict: true });
-  for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]) {
+test("buildPiArgs strict (read-only review) drops extensions, MCP, skills, prompt templates, and project trust", () => {
+  const strict = buildPiArgs({ prompt: "x", preset: "readonly", strict: true, projectTrust: true });
+  for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-approve"]) {
     assert.ok(strict.includes(flag), `strict must pass ${flag}`);
   }
+  assert.ok(!strict.includes("--approve"), "strict must never pass --approve");
   assert.deepEqual(strict.slice(strict.indexOf("--tools"), strict.indexOf("--tools") + 2), ["--tools", "read,grep,find,ls"]);
 
   // Plain task runs keep extensions and MCP available.
@@ -421,10 +422,54 @@ test("parseArgv rejects unknown short flags instead of swallowing them into prom
   assert.deepEqual(numeric.rest, ["offset", "-1", "-"]);
 });
 
-test("quoteCmdArg flattens newlines so cmd.exe fallback cannot split commands", () => {
-  const quoted = quoteCmdArg("line1\nwhoami\r\necho pwned");
+test("quoteCmdArg flattens bare CR and newlines so cmd.exe fallback cannot split commands", () => {
+  const quoted = quoteCmdArg("line1\nwhoami\r\necho pwned\rbare_cr");
   assert.ok(!quoted.includes("\n"), "newline must not remain");
   assert.ok(!quoted.includes("\r"), "carriage return must not remain");
+});
+
+test("cmd shim safely passes quote-breakout payloads without executing injected commands (Windows)", { skip: process.platform !== "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-plugin-cmd-inject-"));
+  try {
+    const dumpJs = path.join(dir, "dump.js");
+    const nodeShim = path.join(dir, "pi.cmd");
+    const echoShim = path.join(dir, "echo.cmd");
+    fs.writeFileSync(dumpJs, "console.log(JSON.stringify(process.argv.slice(2)));");
+    fs.writeFileSync(nodeShim, `@echo off\r\n"${process.execPath}" "${dumpJs}" %*\r\n`);
+    fs.writeFileSync(echoShim, "@echo off\r\necho ARGS:%*\r\n");
+
+    const payloads = [
+      'a"&echo INJECTED&"b',
+      'x"|echo INJECTED|"y',
+      "c:\\trailing\\slash\\",
+      "%EVIL_CMD_VAR%",
+      "%1",
+      "100% (a) ^ !x! < >",
+      "",
+    ];
+    const env = { ...process.env, EVIL_CMD_VAR: "v&echo INJECTED" };
+    const nodeSpec = buildSpawnSpec({ cmd: nodeShim, prefix: [], cmdShim: true }, payloads);
+    const nodeRes = spawnSync(nodeSpec.cmd, nodeSpec.args, {
+      encoding: "utf8",
+      env,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+    assert.equal(nodeRes.status, 0, nodeRes.stderr);
+    assert.deepEqual(JSON.parse(nodeRes.stdout.trim()), payloads);
+
+    const echoSpec = buildSpawnSpec({ cmd: echoShim, prefix: [], cmdShim: true }, payloads);
+    const echoRes = spawnSync(echoSpec.cmd, echoSpec.args, {
+      encoding: "utf8",
+      env,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+    assert.equal(echoRes.status, 0, echoRes.stderr);
+    assert.doesNotMatch(echoRes.stdout, /^INJECTED\s*$/m, "injected command must not execute");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("buildPiArgs supports rpc mode without -p or trailing prompt", () => {
@@ -539,4 +584,75 @@ test("parseArgv recognizes new L1/L2 flags", () => {
   assert.equal(taskParsed.flags.mode, "json");
   assert.equal(taskParsed.flags["stall-warn"], "120");
   assert.deepEqual(taskParsed.unknown, []);
+});
+
+test("applyEvent maintains activeTool and phase === tool across parallel tool executions", () => {
+  const state = createRunState();
+  const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+
+  applyEvent(state, { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "npm test" } }, t0);
+  applyEvent(state, { type: "tool_execution_start", toolCallId: "t2", toolName: "read", args: { path: "a.js" } }, t0 + 1000);
+  assert.equal(state.phase, "tool");
+  assert.equal(state.activeTools.length, 2);
+  assert.equal(state.activeTool.id, "t1");
+
+  // Ending t1 first must keep phase === "tool" and promote t2 to activeTool.
+  applyEvent(state, { type: "tool_execution_end", toolCallId: "t1", toolName: "bash", isError: false }, t0 + 2000);
+  assert.equal(state.phase, "tool");
+  assert.equal(state.activeTool.id, "t2");
+  assert.equal(state.phaseDetail, "read(a.js)");
+
+  // Ending the last tool flips phase back to "thinking".
+  applyEvent(state, { type: "tool_execution_end", toolCallId: "t2", toolName: "read", isError: false }, t0 + 3000);
+  assert.equal(state.activeTool, null);
+  assert.equal(state.activeTools.length, 0);
+  assert.equal(state.phase, "thinking");
+  assert.equal(state.phaseDetail, null);
+
+  // Reverse completion order: t4 ends before t3, t3 must remain active.
+  applyEvent(state, { type: "tool_execution_start", toolCallId: "t3", toolName: "bash", args: { command: "sleep 1" } }, t0 + 4000);
+  applyEvent(state, { type: "tool_execution_start", toolCallId: "t4", toolName: "grep", args: { pattern: "foo" } }, t0 + 5000);
+  applyEvent(state, { type: "tool_execution_end", toolCallId: "t4", toolName: "grep", isError: false }, t0 + 6000);
+  assert.equal(state.phase, "tool");
+  assert.equal(state.activeTool.id, "t3");
+  applyEvent(state, { type: "tool_execution_end", toolCallId: "t3", toolName: "bash", isError: false }, t0 + 7000);
+  assert.equal(state.activeTool, null);
+  assert.equal(state.phase, "thinking");
+});
+
+test("effectiveUsage stays monotonic across sessionStatsUsage fallback, resumed sessions, and turn_end accumulation", () => {
+  const state = createRunState();
+  // 1. Before events report any usage, sessionStatsUsage acts as fallback.
+  state.sessionStatsUsage = { input: 40, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 50, cost: 0.001 };
+  assert.equal(effectiveUsage(state).totalTokens, 50);
+
+  // 2. Once turn_end reports run usage, session-wide stats (e.g. 500k on a resumed session)
+  // must neither double-count nor overwrite this run's usage.
+  state.sessionStatsUsage = { input: 400_000, output: 100_000, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 500_000, cost: 2.5 };
+  applyEvent(state, {
+    type: "turn_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+      usage: { input: 100, output: 25, totalTokens: 125, cost: { total: 0.004 } },
+    },
+  });
+  assert.equal(effectiveUsage(state).totalTokens, 125);
+  assert.equal(state.usage.totalTokens, 125);
+
+  // 3. If a subsequent turn reports streaming usage via message_update but omits usage on turn_end,
+  // turn_end must preserve the streaming usage instead of dropping it.
+  applyEvent(state, { type: "turn_start" });
+  applyEvent(state, {
+    type: "message_update",
+    usage: { input: 30, output: 10, totalTokens: 40, cost: { total: 0.001 } },
+    assistantMessageEvent: { type: "text_delta", delta: "next" },
+  });
+  assert.equal(effectiveUsage(state).totalTokens, 165);
+  applyEvent(state, {
+    type: "turn_end",
+    message: { role: "assistant", content: [{ type: "text", text: "next" }] },
+  });
+  assert.equal(state.usage.totalTokens, 165);
+  assert.equal(effectiveUsage(state).totalTokens, 165);
 });

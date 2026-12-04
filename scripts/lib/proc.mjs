@@ -153,19 +153,23 @@ export function resolveNpmShimCli(shimPath) {
 }
 
 /**
- * Escape a single argument for `cmd.exe /d /s /c` so shell metacharacters
- * (`& | < > ^ ( ) % ! "`) are passed literally instead of executed.
+ * Escape a single argument for `cmd.exe /d /s /c` invoking a `.cmd` / `.bat` shim
+ * so shell metacharacters (`& | < > ^ ( ) % ! "`) survive both the outer `/c`
+ * parse and the inner batch `%*` expansion literally instead of executing.
  * @param {string} arg
  * @returns {string}
  */
 export function quoteCmdArg(arg) {
-  // cmd.exe treats CR/LF as command separators; flatten newlines so the fallback
-  // batch path can never split a multi-line argument into a second command.
-  const str = String(arg ?? "").replace(/\r?\n/g, " ");
-  // Escape double quotes for Windows CRT argv parsing, then wrap in quotes
-  // and caret-escape cmd.exe metacharacters outside/inside safely.
+  // cmd.exe treats CR and LF (including bare `\r`) as command separators; flatten
+  // them so the fallback batch path can never split an argument into a second command.
+  const str = String(arg ?? "").replace(/\r\n|[\r\n]/g, " ");
+  // Escape double quotes for Windows CRT argv parsing, then wrap in quotes.
   const crtQuoted = `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
-  return crtQuoted.replace(/[()%!^"<>&|]/g, "^$&");
+  // Escape metacharacters twice: once for the outer `cmd.exe /d /s /c` pass and
+  // once for the inner `.cmd` shim's `%*` re-parse (where `\"` would otherwise
+  // close a quote and expose `& | < >` as live shell operators).
+  const escapeCmd = (text) => text.replace(/[()%!^"<>&|]/g, "^$&");
+  return escapeCmd(escapeCmd(crtQuoted));
 }
 
 /**
@@ -359,8 +363,9 @@ export function buildPiArgs(o) {
   // `strict` (read-only reviews of untrusted diffs) must also drop every
   // repo-controlled code/config source, not just tighten the tool allowlist.
   if (o.lean || o.strict) args.push("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates");
-  if (o.projectTrust === true) args.push("--approve");
-  if (o.projectTrust === false) args.push("--no-approve");
+  const trust = o.strict ? false : o.projectTrust;
+  if (trust === true) args.push("--approve");
+  if (trust === false) args.push("--no-approve");
 
   if (mode !== "rpc") {
     args.push("--", o.prompt);
@@ -440,11 +445,15 @@ function addUsage(target, raw) {
   }
 }
 
-/** Return committed usage plus any in-flight streaming turn usage. */
+/** Return committed usage plus any in-flight streaming turn usage (falling back to session stats only when events reported none). */
 export function effectiveUsage(state) {
   const base = { ...(state?.usage || emptyUsage()) };
   if (state?.currentTurnUsage) {
     addUsage(base, state.currentTurnUsage);
+  }
+  const fallback = state?.sessionStatsUsage;
+  if (base.totalTokens === 0 && base.cost === 0 && fallback && (fallback.totalTokens > 0 || fallback.cost > 0)) {
+    return { ...fallback };
   }
   return base;
 }
@@ -459,6 +468,7 @@ export function createRunState() {
     phase: "starting",
     phaseDetail: null,
     activeTool: null,
+    activeTools: [],
     lastTool: null,
     lastEventAt: null,
     lastEventType: null,
@@ -474,6 +484,7 @@ export function createRunState() {
     toolErrors: [],
     usage: emptyUsage(),
     currentTurnUsage: null,
+    sessionStatsUsage: null,
   };
 }
 
@@ -531,11 +542,13 @@ export function applyEvent(state, event, nowMs = Date.now()) {
       state.turns += 1;
       state.phase = "thinking";
       state.phaseDetail = null;
+      state.activeTools = [];
+      state.activeTool = null;
       state.currentTurnUsage = null;
       return null;
 
     case "message_start":
-      if (event.message?.role === "assistant" && state.phase !== "tool") {
+      if (event.message?.role === "assistant" && !(state.activeTools?.length) && state.phase !== "tool") {
         state.phase = "thinking";
       }
       return null;
@@ -548,15 +561,17 @@ export function applyEvent(state, event, nowMs = Date.now()) {
         }
       }
       const subType = event.assistantMessageEvent?.type;
-      if (subType === "thinking_start" || subType === "thinking_delta") {
-        state.phase = "thinking";
-        state.phaseDetail = null;
-      } else if (subType === "text_start" || subType === "text_delta") {
-        state.phase = "streaming";
-        state.phaseDetail = null;
-      } else if (subType === "toolcall_start") {
-        state.phase = "tool";
-        state.phaseDetail = event.assistantMessageEvent.toolName || null;
+      if (!(state.activeTools?.length)) {
+        if (subType === "thinking_start" || subType === "thinking_delta") {
+          state.phase = "thinking";
+          state.phaseDetail = null;
+        } else if (subType === "text_start" || subType === "text_delta") {
+          state.phase = "streaming";
+          state.phaseDetail = null;
+        } else if (subType === "toolcall_start") {
+          state.phase = "tool";
+          state.phaseDetail = event.assistantMessageEvent.toolName || null;
+        }
       }
       return null;
     }
@@ -565,14 +580,19 @@ export function applyEvent(state, event, nowMs = Date.now()) {
       state.toolCalls += 1;
       const summary = summarizeToolCall(event.toolName, event.args);
       state.lastTool = summary;
-      state.phase = "tool";
-      state.phaseDetail = summary;
-      state.activeTool = {
-        id: typeof event.toolCallId === "string" ? event.toolCallId : null,
+      const entry = {
+        id: typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : null,
         name: typeof event.toolName === "string" && event.toolName ? event.toolName : "tool",
         summary,
         startedAt: new Date(nowMs).toISOString(),
       };
+      if (!Array.isArray(state.activeTools)) state.activeTools = [];
+      const existingIdx = entry.id ? state.activeTools.findIndex((t) => t.id === entry.id) : -1;
+      if (existingIdx !== -1) state.activeTools[existingIdx] = entry;
+      else state.activeTools.push(entry);
+      state.activeTool = state.activeTools[0] ?? null;
+      state.phase = "tool";
+      state.phaseDetail = state.activeTool ? state.activeTool.summary : summary;
       return `\u2192 ${summary}`;
     }
 
@@ -582,13 +602,28 @@ export function applyEvent(state, event, nowMs = Date.now()) {
 
     case "tool_execution_end": {
       if (event.isError) state.toolErrors.push(`${event.toolName || "tool"} failed`);
-      if (
-        state.activeTool &&
-        (!event.toolCallId || !state.activeTool.id || state.activeTool.id === event.toolCallId)
-      ) {
-        state.activeTool = null;
+      if (!Array.isArray(state.activeTools)) state.activeTools = [];
+      let removeIdx = -1;
+      if (typeof event.toolCallId === "string" && event.toolCallId) {
+        removeIdx = state.activeTools.findIndex((t) => t.id === event.toolCallId);
       }
-      if (state.phase === "tool") {
+      if (removeIdx === -1 && typeof event.toolName === "string" && event.toolName) {
+        // Fallback for events lacking toolCallId (or mismatched ids): remove the oldest matching tool.
+        removeIdx = state.activeTools.findIndex(
+          (t) => (!t.id || !event.toolCallId) && t.name === event.toolName,
+        );
+      }
+      if (removeIdx === -1 && !event.toolCallId && state.activeTools.length > 0) {
+        removeIdx = state.activeTools.length - 1;
+      }
+      if (removeIdx !== -1) {
+        state.activeTools.splice(removeIdx, 1);
+      }
+      state.activeTool = state.activeTools[0] ?? null;
+      if (state.activeTool) {
+        state.phase = "tool";
+        state.phaseDetail = state.activeTool.summary;
+      } else if (state.phase === "tool") {
         state.phase = "thinking";
         state.phaseDetail = null;
       }
@@ -597,12 +632,17 @@ export function applyEvent(state, event, nowMs = Date.now()) {
 
     case "turn_end": {
       const message = event.message;
+      const streamingUsage = state.currentTurnUsage;
+      state.activeTools = [];
       state.activeTool = null;
       state.currentTurnUsage = null;
       if (message?.role === "assistant") {
         const text = textOf(message);
         if (text.trim()) state.text = text;
         if (message.usage) addUsage(state.usage, message.usage);
+        else if (streamingUsage) addUsage(state.usage, streamingUsage);
+      } else if (streamingUsage) {
+        addUsage(state.usage, streamingUsage);
       }
       if (state.phase === "tool" || state.phase === "streaming") {
         state.phase = "thinking";
@@ -653,6 +693,7 @@ export function applyEvent(state, event, nowMs = Date.now()) {
       return null;
 
     case "agent_end": {
+      state.activeTools = [];
       state.activeTool = null;
       const messages = Array.isArray(event.messages) ? event.messages : [];
       for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -668,6 +709,7 @@ export function applyEvent(state, event, nowMs = Date.now()) {
     case "agent_settled":
       state.settled = true;
       state.aborted = Boolean(event.aborted);
+      state.activeTools = [];
       state.activeTool = null;
       state.phase = event.aborted ? "aborted" : "completed";
       state.phaseDetail = null;
@@ -926,6 +968,9 @@ export function runPi({
       if (timer) clearTimeout(timer);
       cleanupSignals();
       if (buffer.trim()) handleLine(buffer);
+      // Fold any in-flight turn usage so aborted/timed-out runs never drop usage.
+      state.usage = effectiveUsage(state);
+      state.currentTurnUsage = null;
       const exitCode = code ?? (timedOut ? 124 : 1);
       // Older Pi versions (or a failed JSON mode) fall back to plain stdout.
       if (!state.text && rawAll.trim()) state.text = rawAll.trim();
@@ -1081,7 +1126,8 @@ export function runPiRpc({
     let shuttingDown = false;
     let promptFailed = false;
     let timedOut = false;
-    let abortRequested = false;
+    let abortAccepted = false;
+    let pendingAborts = 0;
     let inFlightControls = 0;
     let pendingShutdownCheck = false;
     let seq = 0;
@@ -1242,9 +1288,7 @@ export function runPiRpc({
             const cq = await sendCommand({ type: "clear_queue" }).catch(() => null);
             if (cq?.success) cleared = cq.data ?? null;
           }
-          const priorAbortRequested = abortRequested;
-          abortRequested = true;
-          let abortAccepted = false;
+          pendingAborts += 1;
           try {
             const res = await sendCommand({ type: "abort" }, { commandTimeoutMs: 20_000 });
             if (!res.success) return { ok: false, error: res.error || "abort rejected by pi" };
@@ -1254,8 +1298,7 @@ export function runPiRpc({
             recordControlEvent("abort");
             return { ok: true, data: { aborted: true, cleared } };
           } finally {
-            // A rejected/timed-out abort must not force exit code 130 on a run that finishes normally.
-            if (!abortAccepted) abortRequested = priorAbortRequested;
+            pendingAborts -= 1;
           }
         } catch (error) {
           return { ok: false, error: error.message };
@@ -1337,8 +1380,8 @@ export function runPiRpc({
           if (typeof onEvent === "function") onEvent(state, { type: "session", id: state.sessionId });
         } else if (event.command === "get_session_stats" && event.success && event.data) {
           if (event.data.contextUsage) state.contextUsage = event.data.contextUsage;
-          if (state.usage.totalTokens === 0 && event.data.tokens) {
-            addUsage(state.usage, {
+          if (event.data.tokens) {
+            const parsed = parseUsageRecord({
               input: event.data.tokens.input,
               output: event.data.tokens.output,
               cacheRead: event.data.tokens.cacheRead,
@@ -1346,6 +1389,11 @@ export function runPiRpc({
               totalTokens: event.data.tokens.total,
               cost: event.data.cost,
             });
+            // Keep session-stats totals separate from turn_end accumulation so mid-run
+            // `stats` queries never double-count when turn_end later arrives.
+            if (parsed && (parsed.totalTokens > 0 || parsed.cost > 0)) {
+              state.sessionStatsUsage = parsed;
+            }
           }
         }
         // A successful steer/follow_up normally starts or queues another turn, so
@@ -1420,8 +1468,11 @@ export function runPiRpc({
       if (buffer.trim()) handleLine(buffer);
       rejectAllPending(`pi exited (code ${code ?? "null"})`);
       if (!state.text && rawAll.trim()) state.text = rawAll.trim();
+      // Preserve in-flight turn or session-stats usage on abort/timeout/normal close.
+      state.usage = effectiveUsage(state);
+      state.currentTurnUsage = null;
 
-      const wasAborted = state.aborted || abortRequested;
+      const wasAborted = state.aborted || abortAccepted || (pendingAborts > 0 && !state.settled);
       state.aborted = wasAborted;
       let exitCode = code ?? (timedOut ? 124 : 1);
       if (timedOut) exitCode = 124;
