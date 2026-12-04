@@ -337,6 +337,7 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
     }
   }
 
+  const strict = Boolean(forcePreset);
   const args = buildPiArgs({
     mode,
     prompt: effectivePrompt,
@@ -346,8 +347,8 @@ function buildInvocation({ prompt, flags, cwd, requireSession = false, forcePres
     tools,
     sessionId,
     lean: flagBool(flags, "lean"),
-    strict: Boolean(forcePreset),
-    projectTrust: flagBool(flags, "no-project-trust") ? false : true,
+    strict,
+    projectTrust: strict || flagBool(flags, "no-project-trust") ? false : true,
   });
 
   return { mode, args, prompt: effectivePrompt, model, preset, sessionId, promptFile };
@@ -379,24 +380,28 @@ function createSnapshotUpdater(jobId, { throttleMs = 1000 } = {}) {
       const current = readMeta(jobId);
       if (!current || TERMINAL_STATES.includes(current.status)) return;
       lastWriteMs = now;
-      updateMeta(jobId, {
-        phase: state.phase || current.phase,
-        phaseDetail: state.phaseDetail ?? null,
-        toolCalls: state.toolCalls,
-        turns: state.turns,
-        lastTool: state.lastTool,
-        activeTool: state.activeTool,
-        sessionId: state.sessionId || current.sessionId || null,
-        usage: effectiveUsage(state),
-        lastEventAt: state.lastEventAt,
-        lastEventType: state.lastEventType,
-        retry: state.retry,
-        pendingSteersCount: state.pendingSteers.length,
-        pendingFollowUpsCount: state.pendingFollowUps.length,
-        steersSent: state.steersSent,
-        followUpsSent: state.followUpsSent,
-        ...(state.contextUsage ? { contextUsage: state.contextUsage } : {}),
-      });
+      updateMeta(
+        jobId,
+        {
+          phase: state.phase || current.phase,
+          phaseDetail: state.phaseDetail ?? null,
+          toolCalls: state.toolCalls,
+          turns: state.turns,
+          lastTool: state.lastTool,
+          activeTool: state.activeTool,
+          sessionId: state.sessionId || current.sessionId || null,
+          usage: effectiveUsage(state),
+          lastEventAt: state.lastEventAt,
+          lastEventType: state.lastEventType,
+          retry: state.retry,
+          pendingSteersCount: state.pendingSteers.length,
+          pendingFollowUpsCount: state.pendingFollowUps.length,
+          steersSent: state.steersSent,
+          followUpsSent: state.followUpsSent,
+          ...(state.contextUsage ? { contextUsage: state.contextUsage } : {}),
+        },
+        { onlyIfNonTerminal: true },
+      );
     } catch {
       /* best effort: never break a run if the job store becomes unwritable */
     }
@@ -433,10 +438,7 @@ function createControlLifecycle(jobId) {
             return srv.close().then(() => null);
           }
           try {
-            const current = readMeta(jobId);
-            if (current && !TERMINAL_STATES.includes(current.status)) {
-              updateMeta(jobId, { controllable: true });
-            }
+            updateMeta(jobId, { controllable: true }, { onlyIfNonTerminal: true });
           } catch {
             /* best effort */
           }
@@ -533,7 +535,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
     onSpawn: (child) => {
       if (jobId && child.pid) {
         try {
-          updateMeta(jobId, { childPid: child.pid });
+          updateMeta(jobId, { childPid: child.pid }, { onlyIfNonTerminal: true });
         } catch {
           /* best effort */
         }
@@ -582,12 +584,14 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
     }
   }
 
+  const finalUsage = effectiveUsage(result.state);
+
   // Record terminal job state (best-effort).
   if (jobId) {
     try {
-      const current = readMeta(jobId);
-      if (!TERMINAL_STATES.includes(current?.status)) {
-        updateMeta(jobId, {
+      updateMeta(
+        jobId,
+        {
           status: outcome.status,
           phase: outcome.phase,
           phaseDetail: null,
@@ -602,13 +606,14 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           lastEventAt: result.state.lastEventAt,
           steersSent: result.state.steersSent,
           followUpsSent: result.state.followUpsSent,
-          usage: result.state.usage,
+          usage: finalUsage,
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
           ...(outputFileError ? { outputFileError } : {}),
           finishedAt,
           stderr: result.stderr ? result.stderr.slice(-4000) : null,
-        });
-      }
+        },
+        { onlyIfNonTerminal: true },
+      );
       if (text) fs.writeFileSync(paths(jobId).output, text);
     } catch {
       /* never fail a foreground run if the job store is unwritable */
@@ -634,7 +639,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           toolCalls: result.state.toolCalls,
           steersSent: result.state.steersSent,
           followUpsSent: result.state.followUpsSent,
-          usage: result.state.usage,
+          usage: finalUsage,
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
           errors: result.state.errors,
           toolErrors: result.state.toolErrors,
@@ -653,7 +658,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
       warn("pi returned no text");
     }
 
-    const usage = formatUsage(result.state.usage);
+    const usage = formatUsage(finalUsage);
     const label = result.timedOut
       ? "timed out"
       : result.aborted
@@ -723,20 +728,19 @@ function launchBackground({ kind, prompt, invocation, flags, cwd }) {
   });
   child.unref();
 
-  // Only transition starting -> running if the detached child has not already
-  // updated (or finished) the job, preventing a fast-exit race from reverting terminal status.
-  const current = readMeta(id);
-  if (current?.status === "starting") {
-    updateMeta(id, {
+  // Atomically transition starting -> running only if the detached child has
+  // not already updated (or finished) the job, preventing a fast-exit TOCTOU race.
+  const finalMeta = updateMeta(
+    id,
+    {
       pid: child.pid ?? null,
       status: child.pid ? "running" : "failed",
       phase: child.pid ? "launched" : "failed to spawn background worker",
       startedAt: new Date().toISOString(),
       ...(child.pid ? {} : { finishedAt: new Date().toISOString(), exitCode: 1 }),
-    });
-  }
-
-  const finalMeta = readMeta(id);
+    },
+    { onlyIfStatus: ["starting"] },
+  );
   const failedToLaunch = !child.pid && finalMeta?.status === "failed";
 
   if (flagBool(flags, "json")) {
@@ -1096,15 +1100,27 @@ async function cmdCancel(rest, cwd) {
     meta.childPid && meta.childPid !== meta.pid ? killTreeAndWait(meta.childPid) : Promise.resolve(),
   ]);
   removeControlFile(meta.id);
-  updateMeta(meta.id, {
-    status: "cancelled",
-    phase: "stopped by user",
-    phaseDetail: null,
-    activeTool: null,
-    controllable: false,
-    toolCalls: Math.max(Number(meta.toolCalls || 0), live.toolCalls),
-    finishedAt: new Date().toISOString(),
-  });
+  const updated = updateMeta(
+    meta.id,
+    {
+      status: "cancelled",
+      phase: "stopped by user",
+      phaseDetail: null,
+      activeTool: null,
+      controllable: false,
+      toolCalls: Math.max(Number(meta.toolCalls || 0), live.toolCalls),
+      finishedAt: new Date().toISOString(),
+    },
+    { onlyIfNonTerminal: true },
+  );
+  if (!updated) {
+    process.stdout.write(`Job ${meta.id} no longer exists.\n`);
+    return 0;
+  }
+  if (updated.status !== "cancelled") {
+    process.stdout.write(`Job ${meta.id} is already ${updated.status}.\n`);
+    return 0;
+  }
   process.stdout.write(`Cancelled ${meta.id}\n`);
   return 0;
 }
@@ -1329,7 +1345,15 @@ async function runJob(id) {
   logStream.on("error", () => {
     /* best effort log stream (disk full / directory removed must not crash the worker) */
   });
-  updateMeta(id, { status: "running", phase: "starting", pid: process.pid, startedAt: new Date().toISOString() });
+  const startedMeta = updateMeta(
+    id,
+    { status: "running", phase: "starting", pid: process.pid, startedAt: new Date().toISOString() },
+    { onlyIfNonTerminal: true },
+  );
+  if (!startedMeta || TERMINAL_STATES.includes(startedMeta.status)) {
+    await closeStream(logStream);
+    return 0;
+  }
 
   // `args` lives in argv.json (older jobs still carry it inside meta).
   const args = readArgv(id) ?? meta.args ?? [];
@@ -1377,7 +1401,7 @@ async function runJob(id) {
     rawStream: logStream,
     onSpawn: (child) => {
       childPid = child.pid ?? null;
-      if (childPid) updateMeta(id, { childPid });
+      if (childPid) updateMeta(id, { childPid }, { onlyIfNonTerminal: true });
     },
     onEvent: (state, event) => {
       updateSnapshot(state, event);
@@ -1415,18 +1439,43 @@ async function runJob(id) {
       }
     }
 
-    // Re-read before writing terminal status so an external `cancel` is never overwritten.
-    const current = readMeta(id);
-    if (TERMINAL_STATES.includes(current?.status)) {
+    const finalUsage = effectiveUsage(result.state);
+    if (terminatedBySignal) {
+      updateMeta(
+        id,
+        {
+          status: "cancelled",
+          phase: "stopped by user",
+          phaseDetail: null,
+          activeTool: null,
+          controllable: false,
+          exitCode: result.code,
+          sessionId: result.state.sessionId,
+          toolCalls: result.state.toolCalls,
+          turns: result.state.turns,
+          lastTool: result.state.lastTool,
+          lastEventAt: result.state.lastEventAt,
+          steersSent: result.state.steersSent,
+          followUpsSent: result.state.followUpsSent,
+          usage: finalUsage,
+          ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
+          finishedAt: new Date().toISOString(),
+        },
+        { onlyIfNonTerminal: true },
+      );
       return result.code;
     }
-    if (terminatedBySignal) {
-      updateMeta(id, {
-        status: "cancelled",
-        phase: "stopped by user",
+
+    const outcome = terminalOutcome(result);
+    updateMeta(
+      id,
+      {
+        status: outcome.status,
+        phase: outcome.phase,
         phaseDetail: null,
         activeTool: null,
         controllable: false,
+        aborted: Boolean(result.aborted),
         exitCode: result.code,
         sessionId: result.state.sessionId,
         toolCalls: result.state.toolCalls,
@@ -1435,41 +1484,20 @@ async function runJob(id) {
         lastEventAt: result.state.lastEventAt,
         steersSent: result.state.steersSent,
         followUpsSent: result.state.followUpsSent,
-        usage: result.state.usage,
+        usage: finalUsage,
         ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
         finishedAt: new Date().toISOString(),
-      });
-      return result.code;
-    }
-
-    const outcome = terminalOutcome(result);
-    updateMeta(id, {
-      status: outcome.status,
-      phase: outcome.phase,
-      phaseDetail: null,
-      activeTool: null,
-      controllable: false,
-      aborted: Boolean(result.aborted),
-      exitCode: result.code,
-      sessionId: result.state.sessionId,
-      toolCalls: result.state.toolCalls,
-      turns: result.state.turns,
-      lastTool: result.state.lastTool,
-      lastEventAt: result.state.lastEventAt,
-      steersSent: result.state.steersSent,
-      followUpsSent: result.state.followUpsSent,
-      usage: result.state.usage,
-      ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
-      finishedAt: new Date().toISOString(),
-      stderr: result.stderr ? result.stderr.slice(-4000) : null,
-    });
+        stderr: result.stderr ? result.stderr.slice(-4000) : null,
+      },
+      { onlyIfNonTerminal: true },
+    );
 
     return result.code;
   } catch (error) {
     await closeStream(logStream);
-    const current = readMeta(id);
-    if (!TERMINAL_STATES.includes(current?.status)) {
-      updateMeta(id, {
+    updateMeta(
+      id,
+      {
         status: "failed",
         phase: "runner error",
         phaseDetail: null,
@@ -1478,8 +1506,9 @@ async function runJob(id) {
         exitCode: 1,
         finishedAt: new Date().toISOString(),
         stderr: String(error?.stack || error?.message || error).slice(-4000),
-      });
-    }
+      },
+      { onlyIfNonTerminal: true },
+    );
     return 1;
   } finally {
     await control.close();

@@ -13,6 +13,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { sendControl } from "../scripts/lib/control.mjs";
+
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.resolve(TEST_DIR, "..", "scripts", "pi-runner.mjs");
 
@@ -108,7 +110,8 @@ if (mode === "rpc") {
           data: { sessionId: "stub-session", isStreaming: !settled },
         });
         break;
-      case "get_session_stats":
+      case "get_session_stats": {
+        const resumedTotal = Number(process.env.STUB_SESSION_STATS_TOKENS || 135);
         send({
           id: cmd.id,
           type: "response",
@@ -116,12 +119,13 @@ if (mode === "rpc") {
           success: true,
           data: {
             sessionId: "stub-session",
-            tokens: { input: 100, output: 25, cacheRead: 10, cacheWrite: 0, total: 135 },
-            cost: 0.0042,
+            tokens: { input: resumedTotal - 35, output: 25, cacheRead: 10, cacheWrite: 0, total: resumedTotal },
+            cost: resumedTotal === 135 ? 0.0042 : 1.5,
             contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 },
           },
         });
         break;
+      }
       case "prompt":
         if (process.env.STUB_PROMPT_LOG) {
           fs.appendFileSync(process.env.STUB_PROMPT_LOG, JSON.stringify(cmd.message) + "\\n");
@@ -228,6 +232,15 @@ if (mode === "rpc") {
         if (scenario === "reject-abort") {
           send({ id: cmd.id, type: "response", command: "abort", success: false, error: "nothing to abort" });
           setTimeout(finishRun, 300);
+          break;
+        }
+        if (scenario === "reject-abort-concurrent") {
+          // Delay each rejection slightly so two concurrent aborts overlap in flight.
+          const delay = (globalThis.__abortCount = (globalThis.__abortCount || 0) + 1) === 1 ? 80 : 160;
+          setTimeout(() => {
+            send({ id: cmd.id, type: "response", command: "abort", success: false, error: "nothing to abort" });
+            if (delay === 160) setTimeout(finishRun, 80);
+          }, delay);
           break;
         }
         aborted = true;
@@ -360,10 +373,11 @@ test("review keeps pi read-only even when --shell is passed", () => {
     assert.equal(toolsOf(box.stubArgv().at(-1)), "read,grep,find,ls");
     assert.equal(excludeToolsOf(box.stubArgv().at(-1)), null);
     assert.match(result.stderr, /read-only/);
-    // Untrusted diffs: no repo-controlled extensions, MCP, skills or prompt templates.
-    for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]) {
+    // Untrusted diffs: no repo-controlled extensions, MCP, skills, prompt templates, or project trust.
+    for (const flag of ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-approve"]) {
       assert.ok(box.stubArgv().at(-1).includes(flag), `review must pass ${flag}`);
     }
+    assert.ok(!box.stubArgv().at(-1).includes("--approve"), "review must not pass --approve");
   } finally {
     box.cleanup();
   }
@@ -1472,6 +1486,99 @@ test("oversized json-mode prompt with modifier-only --tools adds +read instead o
     });
     assert.equal(res.status, 0, res.stderr);
     assert.equal(toolsOf(box.stubArgv().at(-1)), "+read,+codemode");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("two concurrent rejected aborts never poison exit code to 130", async () => {
+  const box = sandbox();
+  try {
+    const child = box.spawnAsync(["task", "concurrent reject abort", "--json"], {
+      STUB_RPC_SCENARIO: "reject-abort-concurrent",
+    });
+    const done = waitChild(child);
+
+    const active = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active);
+
+    const prevJobs = process.env.PI_SUBAGENT_JOBS;
+    process.env.PI_SUBAGENT_JOBS = box.jobs;
+    let ab1;
+    let ab2;
+    try {
+      [ab1, ab2] = await Promise.all([
+        sendControl(active.id, { action: "abort", clearQueue: false }),
+        sendControl(active.id, { action: "abort", clearQueue: false }),
+      ]);
+    } finally {
+      if (prevJobs === undefined) delete process.env.PI_SUBAGENT_JOBS;
+      else process.env.PI_SUBAGENT_JOBS = prevJobs;
+    }
+    assert.equal(ab1.ok, false);
+    assert.equal(ab2.ok, false);
+
+    const finished = await done;
+    assert.equal(finished.code, 0, finished.stderr);
+    const out = JSON.parse(finished.stdout);
+    assert.equal(out.aborted, false);
+    assert.equal(out.exitCode, 0);
+    const finalMeta = JSON.parse(box.run(["status", active.id, "--json"]).stdout);
+    assert.equal(finalMeta.status, "finished");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("mid-run stats query does not double-count or inflate resumed-session usage, and abort preserves currentTurnUsage", async () => {
+  const box = sandbox();
+  try {
+    // 1. Mid-run stats (with a much larger session-wide total, e.g. resumed session = 50,000)
+    // must neither double-count nor overwrite this run's actual turn_end usage (135).
+    const child1 = box.spawnAsync(["task", "mid-run stats", "--json"], {
+      STUB_RPC_SCENARIO: "wait-steer-single",
+      STUB_SESSION_STATS_TOKENS: "50000",
+    });
+    const done1 = waitChild(child1);
+    const active1 = await waitForJob(box, (j) => j.status === "running" && j.controllable === true);
+    assert.ok(active1);
+
+    const prevJobs = process.env.PI_SUBAGENT_JOBS;
+    process.env.PI_SUBAGENT_JOBS = box.jobs;
+    try {
+      const statsRes = await sendControl(active1.id, { action: "stats" });
+      assert.equal(statsRes.ok, true);
+    } finally {
+      if (prevJobs === undefined) delete process.env.PI_SUBAGENT_JOBS;
+      else process.env.PI_SUBAGENT_JOBS = prevJobs;
+    }
+
+    const steerRes = box.run(["steer", active1.id, "finish now"]);
+    assert.equal(steerRes.status, 0, steerRes.stderr);
+
+    const finished1 = await done1;
+    assert.equal(finished1.code, 0, finished1.stderr);
+    const out1 = JSON.parse(finished1.stdout);
+    assert.equal(out1.usage.totalTokens, 135, "mid-run/resumed stats must not double-count or overwrite turn_end usage");
+
+    // 2. Aborting after message_update reported 50 tokens must preserve exact 50-token usage (not drop to 0 or inflate to 50000).
+    const child2 = box.spawnAsync(["task", "abort mid-turn usage", "--json"], {
+      STUB_RPC_SCENARIO: "wait-abort",
+      STUB_SESSION_STATS_TOKENS: "50000",
+    });
+    const done2 = waitChild(child2);
+    const active2 = await waitForJob(box, (j) => j.status === "running" && j.controllable === true && j.usage?.totalTokens === 50);
+    assert.ok(active2);
+
+    const abRes = box.run(["abort", active2.id]);
+    assert.equal(abRes.status, 0, abRes.stderr);
+
+    const finished2 = await done2;
+    assert.equal(finished2.code, 130, finished2.stderr);
+    const out2 = JSON.parse(finished2.stdout);
+    assert.equal(out2.usage.totalTokens, 50, `expected preserved streaming usage 50, got ${out2.usage.totalTokens}`);
+    const finalMeta2 = JSON.parse(box.run(["status", active2.id, "--json"]).stdout);
+    assert.equal(finalMeta2.usage.totalTokens, 50, `expected persisted meta usage 50, got ${finalMeta2.usage.totalTokens}`);
   } finally {
     box.cleanup();
   }
