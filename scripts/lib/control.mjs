@@ -311,16 +311,14 @@ export function attachStdinControl(controller, input = process.stdin) {
       void controller.abort({ bashOnly: true });
       return;
     }
-    if (trimmed.startsWith("/steer ")) {
-      void controller.steer(trimmed.slice(7));
+    const steerMatch = /^\/steer\s+([\s\S]+)$/.exec(trimmed);
+    if (steerMatch) {
+      void controller.steer(steerMatch[1]);
       return;
     }
-    if (trimmed.startsWith("/follow-up ")) {
-      void controller.followUp(trimmed.slice(11));
-      return;
-    }
-    if (trimmed.startsWith("/followup ")) {
-      void controller.followUp(trimmed.slice(10));
+    const followMatch = /^\/follow-?up\s+([\s\S]+)$/.exec(trimmed);
+    if (followMatch) {
+      void controller.followUp(followMatch[1]);
       return;
     }
     // Plain non-slash input defaults to mid-turn steering.
@@ -340,17 +338,27 @@ export function attachStdinControl(controller, input = process.stdin) {
     }
   };
 
+  const onEnd = () => {
+    if (buffer.length > 0) {
+      const tail = buffer;
+      buffer = "";
+      handleLine(tail);
+    }
+  };
+
   const onError = () => {
     /* ignore broken stdin pipe */
   };
 
   input.on("data", onData);
+  input.on("end", onEnd);
   input.on("error", onError);
   if (typeof input.resume === "function") input.resume();
   if (typeof input.unref === "function") input.unref();
 
   return () => {
     input.removeListener("data", onData);
+    input.removeListener("end", onEnd);
     input.removeListener("error", onError);
     if (typeof input.pause === "function") input.pause();
   };

@@ -3,7 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+
+import { attachStdinControl } from "../scripts/lib/control.mjs";
 
 import { parseArgv } from "../scripts/pi-runner.mjs";
 import {
@@ -655,4 +658,34 @@ test("effectiveUsage stays monotonic across sessionStatsUsage fallback, resumed 
   });
   assert.equal(state.usage.totalTokens, 165);
   assert.equal(effectiveUsage(state).totalTokens, 165);
+});
+
+test("attachStdinControl flushes trailing commands on EOF without newline and accepts tab separators", async () => {
+  const events = [];
+  const controller = {
+    steer: (msg) => events.push(["steer", msg]),
+    followUp: (msg) => events.push(["followUp", msg]),
+    abort: (opts) => events.push(["abort", opts ?? null]),
+  };
+
+  const input = new PassThrough();
+  const detach = attachStdinControl(controller, input);
+  try {
+    const ended = new Promise((resolve) => input.once("end", resolve));
+    input.write("/steer\tfocus on tests\n");
+    input.write("/follow-up\tcheck edge cases\n");
+    input.write("/followup\tsummarize\n");
+    // Final command without trailing newline must be dispatched on stream end.
+    input.end("/abort");
+    await ended;
+  } finally {
+    detach();
+  }
+
+  assert.deepEqual(events, [
+    ["steer", "focus on tests"],
+    ["followUp", "check edge cases"],
+    ["followUp", "summarize"],
+    ["abort", null],
+  ]);
 });
