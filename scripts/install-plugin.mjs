@@ -165,30 +165,53 @@ export function resolveTarget({ flags, cwd, pluginName, env = process.env }) {
 }
 
 function canonicalPath(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
+  let current = path.resolve(p);
+  const tail = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(p);
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
   }
 }
 
+function normalizeForCompare(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
 function isSameOrInside(candidate, parent) {
-  const rel = path.relative(parent, candidate);
+  const rel = path.relative(normalizeForCompare(parent), normalizeForCompare(candidate));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function pathExistsNoFollow(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Refuse dangerous destinations (filesystem root, home directory, or package source). */
 export function assertSafeTargetDir(targetDir, sourceRoot = ROOT_DIR) {
   const resolved = path.resolve(targetDir);
-  if (path.parse(resolved).root === resolved) {
+  const dstCanon = canonicalPath(resolved);
+  if (path.parse(resolved).root === resolved || path.parse(dstCanon).root === dstCanon) {
     throw new Error(`refusing to operate on filesystem root: ${resolved}`);
   }
   const home = path.resolve(os.homedir());
-  if (canonicalPath(resolved) === canonicalPath(home)) {
+  if (normalizeForCompare(dstCanon) === normalizeForCompare(canonicalPath(home))) {
     throw new Error(`refusing to operate on home directory: ${resolved}`);
   }
   const srcCanon = canonicalPath(sourceRoot);
-  const dstCanon = canonicalPath(resolved);
   if (isSameOrInside(dstCanon, srcCanon) || isSameOrInside(srcCanon, dstCanon)) {
     throw new Error(`refusing to operate on source directory or its ancestor/child: ${resolved}`);
   }
@@ -286,7 +309,7 @@ function installByCopy(sourceRoot, targetDir) {
       throw new Error("staged bundle is missing plugin.json");
     }
 
-    if (fs.existsSync(targetDir)) {
+    if (pathExistsNoFollow(targetDir)) {
       fs.renameSync(targetDir, backup);
       movedExisting = true;
     }
@@ -297,7 +320,7 @@ function installByCopy(sourceRoot, targetDir) {
       fs.rmSync(backup, { recursive: true, force: true });
     }
   } catch (err) {
-    if (movedExisting && !fs.existsSync(targetDir) && fs.existsSync(backup)) {
+    if (movedExisting && !pathExistsNoFollow(targetDir) && pathExistsNoFollow(backup)) {
       try {
         fs.renameSync(backup, targetDir);
       } catch {

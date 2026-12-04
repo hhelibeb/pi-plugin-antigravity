@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseArgv, resolveTarget } from "../scripts/install-plugin.mjs";
+import { assertSafeTargetDir, parseArgv, resolveTarget } from "../scripts/install-plugin.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INSTALLER = path.resolve(TEST_DIR, "..", "scripts", "install-plugin.mjs");
@@ -261,6 +261,48 @@ test("global install runs an agy .cmd shim located in a path with spaces (Window
     assert.equal(calls[0].argv[0], "plugin");
     assert.equal(calls[0].argv[1], "install");
     assert.equal(calls[0].hasManifest, true);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("assertSafeTargetDir rejects a nonexistent child under a symlinked parent pointing to sourceRoot", () => {
+  const box = sandbox();
+  try {
+    const fakeSource = path.join(box.root, "fake-source");
+    fs.mkdirSync(fakeSource, { recursive: true });
+    const linkToSource = path.join(box.root, "link-to-source");
+    // Use directory junction on Windows (works without admin privileges) and symlink on POSIX.
+    fs.symlinkSync(fakeSource, linkToSource, process.platform === "win32" ? "junction" : "dir");
+
+    const nestedNonexistent = path.join(linkToSource, "not-created-yet", "child");
+    assert.throws(
+      () => assertSafeTargetDir(nestedNonexistent, fakeSource),
+      /refusing to operate on source directory/,
+    );
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("install --copy cleanly replaces a dangling symlink at targetDir", () => {
+  const box = sandbox();
+  try {
+    const danglingTarget = path.join(box.root, "dangling-plugin-link");
+    const missingDestination = path.join(box.root, "does-not-exist-target");
+    try {
+      fs.symlinkSync(missingDestination, danglingTarget, process.platform === "win32" ? "junction" : "dir");
+    } catch (err) {
+      if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+        return; // Symlink privilege unavailable on this Windows host.
+      }
+      throw err;
+    }
+
+    const res = box.run(["install", "--copy", "--dir", danglingTarget, "--json"]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(danglingTarget, "plugin.json")), true);
+    assert.equal(fs.lstatSync(danglingTarget).isDirectory(), true);
   } finally {
     box.cleanup();
   }
