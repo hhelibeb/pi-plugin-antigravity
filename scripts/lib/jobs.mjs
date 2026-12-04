@@ -18,6 +18,7 @@ import path from "node:path";
 import { evaluateStall, pidAlive } from "./proc.mjs";
 
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9._-]+$/;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 /** Grace window before a non-terminal job with no pid is reconciled as failed. */
 export const STALE_NO_PID_MS = 60 * 1000;
@@ -45,7 +46,9 @@ export function isSafeJobId(id) {
     id.length > 0 &&
     id !== "." &&
     id !== ".." &&
-    SAFE_JOB_ID_RE.test(id)
+    !id.endsWith(".") &&
+    SAFE_JOB_ID_RE.test(id) &&
+    !WINDOWS_RESERVED_NAME_RE.test(id)
   );
 }
 
@@ -557,9 +560,28 @@ export function resolveJobId(reference) {
     if (!isSafeJobId(prefix) || !isSafeJobId(suffix)) return null;
     const prefixLower = prefix.toLowerCase();
     const suffixLower = suffix.toLowerCase();
+    const prefixWithSep = prefixLower.endsWith("-") ? prefixLower : `${prefixLower}-`;
+    const suffixWithSep = suffixLower.startsWith("-") ? suffixLower : `-${suffixLower}`;
+    // Prefer delimiter-bounded non-overlapping matches so `task…abc123` never collides
+    // with `task2-…-abc123`, then fall back to non-overlapping prefix/suffix matches.
+    const strictMatches = validJobs.filter((name) => {
+      const lowered = name.toLowerCase();
+      return (
+        lowered.length > prefixLower.length + suffixLower.length &&
+        lowered.startsWith(prefixWithSep) &&
+        lowered.endsWith(suffixWithSep)
+      );
+    });
+    if (strictMatches.length > 0) {
+      return strictMatches.length === 1 ? strictMatches[0] : null;
+    }
     const matches = validJobs.filter((name) => {
       const lowered = name.toLowerCase();
-      return lowered.startsWith(prefixLower) && lowered.endsWith(suffixLower);
+      return (
+        lowered.length > prefixLower.length + suffixLower.length &&
+        lowered.startsWith(prefixLower) &&
+        lowered.endsWith(suffixLower)
+      );
     });
     return matches.length === 1 ? matches[0] : null;
   }

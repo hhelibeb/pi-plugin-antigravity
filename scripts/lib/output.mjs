@@ -59,7 +59,7 @@ export function formatCost(cost) {
   if (!Number.isFinite(num) || num <= 0) return null;
   if (num < 0.0001) return "<$0.0001";
   if (num < 0.01) return `$${num.toFixed(4)}`;
-  return `$${num.toFixed(4).replace(/0+$/, "").replace(/\.$/, ".00")}`;
+  return `$${num.toFixed(4).replace(/(\.\d{2,}?)0+$/, "$1")}`;
 }
 
 /** Format token usage totals as a single line (including cost when present). */

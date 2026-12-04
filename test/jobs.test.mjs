@@ -61,6 +61,9 @@ test("isSafeJobId rejects path traversal and invalid characters", () => {
   assert.equal(isSafeJobId("a/b"), false);
   assert.equal(isSafeJobId("a\\b"), false);
   assert.equal(isSafeJobId(""), false);
+  for (const reserved of ["CON", "con", "NUL", "AUX", "PRN", "COM1", "LPT9", "CON.txt", "foo."]) {
+    assert.equal(isSafeJobId(reserved), false, `expected ${reserved} to be rejected`);
+  }
   assert.equal(readMeta("../escape"), null);
   assert.equal(resolveJobId("../escape"), null);
   assert.throws(() => paths("../escape"), /invalid job id/);
@@ -287,6 +290,28 @@ test("resolveJobId accepts a full id, short display id, unique prefix, or unique
   assert.equal(resolveJobId(""), null);
 });
 
+test("resolveJobId enforces delimiter boundaries and non-overlapping prefix/suffix in short ids", () => {
+  createJob({ id: "task-2026-01-01T00-00-00-000Z-abc123", kind: "task", cwd: "/repo" });
+  createJob({ id: "task2-2026-01-01T00-00-00-000Z-abc123", kind: "task2", cwd: "/repo" });
+  createJob({ id: "abcd", kind: "task", cwd: "/repo" });
+
+  assert.equal(
+    resolveJobId("task\u2026abc123"),
+    "task-2026-01-01T00-00-00-000Z-abc123",
+    "delimiter-bounded short id must not collide with task2-...",
+  );
+  assert.equal(
+    resolveJobId("abc\u2026bcd"),
+    null,
+    "overlapping prefix and suffix must not match a shorter job id",
+  );
+  assert.equal(
+    resolveJobId("ab\u2026cd"),
+    null,
+    "ellipsis must elide at least one character",
+  );
+});
+
 test("table pads columns and stays empty for no rows", () => {
   assert.equal(table(["a"], []), "");
   const rendered = table(["job", "status"], [["x", "running"], ["longer", "ok"]]);
@@ -312,6 +337,9 @@ test("formatCost, formatUsage with cost, formatPhase, and formatAge", () => {
   assert.equal(formatCost(0), null);
   assert.equal(formatCost(0.00001), "<$0.0001");
   assert.equal(formatCost(0.0042), "$0.0042");
+  assert.equal(formatCost(0.1), "$0.10");
+  assert.equal(formatCost(1), "$1.00");
+  assert.equal(formatCost(1.5), "$1.50");
   assert.equal(formatCost(0.125), "$0.125");
 
   assert.equal(
