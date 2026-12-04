@@ -1,6 +1,6 @@
 {
   "name": "pi-plugin-antigravity",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "Google Antigravity (agy) plugin for the Pi coding agent CLI — delegate code review, debugging, and coding tasks with zero dependencies and no MCP.",
   "keywords": [

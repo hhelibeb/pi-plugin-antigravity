@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
+### Fixed
+
+- **Atomic background job state transitions**: Serialized job metadata updates and enforced immutable terminal states so concurrent launch, status refresh, cancellation, and completion never overwrite a finished job's outcome; `cancel` now reports when a job has already finished, and `prune` ages out records by completion time without deleting entries with unparsable timestamps (`17d3545`, `0dd1e6d`).
+- **Stricter isolation & accurate usage accounting**: `review` and `adversarial-review` runs now pass `--no-approve` so a repository's own auto-approval settings cannot take effect; parallel tool calls are tracked concurrently in `status`, and token usage / cost estimates are preserved even when a run ends via `abort` or timeout (`ece0de5`, `0dd1e6d`).
+- **Hardened Windows `.cmd` shim argument escaping**: Prevented shell metacharacters and bare carriage returns from breaking out of quoted arguments when launching `.cmd` shims (`ece0de5`).
+- **Safer installer path resolution**: The installer now resolves non-existent subdirectories beneath symlinked or junctioned ancestors, compares paths case-insensitively on Windows, and backs up dangling symlinks at the target path instead of skipping them (`0842b28`).
+- **Reliable piped control commands**: Piped stdin commands (`/abort`, `/steer`, `/follow-up`) are now flushed on EOF even without a trailing newline and accept tabs or repeated whitespace as separators (`0a5c43a`).
+- **SHA-256 Git repos & untracked review size cap**: Staged changes in brand-new SHA-256 Git repositories are now detected accurately, and untracked files are checked against the remaining byte budget before inclusion (`eaafb8c`).
+- **Job ID validation, short-ID disambiguation & cost formatting**: Rejected Windows reserved device names (`CON`, `NUL`, `COM1`, etc.) and trailing-dot job IDs, tightened `prefix…suffix` short-ID matching to avoid cross-prefix collisions, and formatted costs with at least two decimal places (e.g., `$1.50` instead of `$1.5`) (`0b6b129`).
+- **Custom `--tools` handling for oversized prompts**: When falling back to JSON mode with an oversized prompt, an explicit `-read` exclusion in `--tools` is cleanly removed instead of appending a conflicting modifier (`926fe51`).
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed
