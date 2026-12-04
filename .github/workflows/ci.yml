@@ -18,6 +18,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node-version: [22, 24, 26]
+        # macOS runners queue slowly, so keep only the newest Node there while
+        # Linux and Windows still cover the full version range.
+        exclude:
+          - os: macos-latest
+            node-version: 22
+          - os: macos-latest
+            node-version: 24
 
     steps:
       - name: Checkout repository
