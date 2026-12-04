@@ -201,3 +201,43 @@ test("fenceBlock and buildReviewPrompt widen code fences to prevent breakout", (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("readUntracked never overshoots maxTotalBytes when adding a file", () => {
+  const { dir } = makeRepo();
+  try {
+    const names = ["f1.txt", "f2.txt", "f3.txt", "f4.txt"];
+    for (const name of names) {
+      fs.writeFileSync(path.join(dir, name), "a".repeat(250));
+    }
+    const content = readUntracked(dir, names, { maxBytesPerFile: 300, maxTotalBytes: 600 });
+    assert.match(content, /--- untracked: f1\.txt/);
+    assert.match(content, /--- untracked: f2\.txt/);
+    assert.doesNotMatch(content, /--- untracked: f3\.txt/, "3rd file (750B > 600B) must not be embedded");
+    assert.match(content, /2 more untracked files not shown \(size budget reached\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveReviewTarget handles staged changes in a SHA-256 repo with unborn HEAD", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-plugin-git-sha256-"));
+  try {
+    const init = spawnSync("git", ["init", "--object-format=sha256", "--initial-branch=main"], {
+      cwd: dir,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (init.status !== 0) return; // Older git without sha256 support.
+
+    fs.writeFileSync(path.join(dir, "sha256-file.js"), "export const sha256 = true;\n");
+    spawnSync("git", ["add", "sha256-file.js"], { cwd: dir, encoding: "utf8", windowsHide: true });
+
+    const target = resolveReviewTarget(dir);
+    assert.equal(target.error, null);
+    assert.equal(target.empty, false, "staged file in sha256 unborn-HEAD repo must be detected");
+    assert.deepEqual(target.files, ["sha256-file.js"]);
+    assert.match(target.diff, /export const sha256 = true;/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

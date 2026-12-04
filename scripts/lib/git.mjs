@@ -4,8 +4,25 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-/** Git's well-known empty tree hash, used when a repository has no commits yet. */
-const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/** Fallback SHA-1 empty tree hash when `git hash-object` is unavailable. */
+const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/**
+ * Resolve git's empty tree hash for the repository's object format (works for
+ * both SHA-1 and SHA-256 repositories).
+ * @param {string} cwd
+ * @returns {string}
+ */
+function emptyTreeHash(cwd) {
+  const result = spawnSync("git", ["hash-object", "-t", "tree", "--stdin"], {
+    cwd,
+    input: "",
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  const hash = (result.stdout || "").trim();
+  return result.status === 0 && /^[0-9a-f]{40,64}$/i.test(hash) ? hash : EMPTY_TREE_SHA1;
+}
 
 /**
  * Run a git command.
@@ -110,8 +127,8 @@ export function resolveReviewTarget(cwd, o = {}) {
   }
 
   // Handle brand-new repositories with no commits yet (unborn HEAD) by diffing
-  // against git's empty tree so both staged and unstaged edits are captured.
-  const targetRef = base || (hasHead(cwd) ? "HEAD" : EMPTY_TREE);
+  // against git's empty tree (SHA-1 or SHA-256) so both staged and unstaged edits are captured.
+  const targetRef = base || (hasHead(cwd) ? "HEAD" : emptyTreeHash(cwd));
 
   const diff = git(["diff", "--no-color", targetRef, "--"], cwd).stdout;
 
@@ -190,6 +207,11 @@ export function readUntracked(cwd, files, o = {}) {
       if (buffer.includes(0)) {
         chunks.push(`--- untracked: ${relative} (skipped: binary)`);
         continue;
+      }
+      if (used + buffer.length > maxTotalBytes) {
+        chunks.push(`--- ${files.length - index} more untracked files not shown (size budget reached)`);
+        index = files.length;
+        break;
       }
       chunks.push(`--- untracked: ${relative}\n${buffer.toString("utf8")}`);
       used += buffer.length;
