@@ -419,3 +419,78 @@ test("writePrompt/readPrompt and reconcile clean up stale control files", () => 
   assert.equal(reconciled.controllable, false);
   assert.equal(fs.existsSync(paths("task-rpc-1").control), false);
 });
+
+test("updateMeta enforces terminal-state monotonicity and conditional status transitions", () => {
+  createJob({ id: "task-mono", kind: "task", cwd: "/repo", status: "starting" });
+  updateMeta("task-mono", { status: "finished", exitCode: 0, phase: "completed", finishedAt: new Date().toISOString() });
+
+  // Reverting terminal -> running or overwriting terminal -> cancelled must be rejected.
+  const reverted = updateMeta("task-mono", { status: "running", phase: "launched", pid: 1234 });
+  assert.equal(reverted.status, "finished");
+  assert.equal(readMeta("task-mono").status, "finished");
+
+  const overwritten = updateMeta("task-mono", { status: "cancelled", phase: "stopped by user" }, { onlyIfNonTerminal: true });
+  assert.equal(overwritten.status, "finished");
+  assert.equal(readMeta("task-mono").status, "finished");
+
+  const conditional = updateMeta(
+    "task-mono",
+    { status: "running", pid: 4321 },
+    { onlyIfStatus: ["starting"] },
+  );
+  assert.equal(conditional.status, "finished");
+  assert.equal(readMeta("task-mono").pid, null);
+
+  const controllable = updateMeta("task-mono", { controllable: true });
+  assert.equal(controllable.controllable, undefined);
+});
+
+test("pruneJobs preserves corrupt-date jobs and judges age by finishedAt for long-running jobs", () => {
+  // 1. Corrupt createdAt must not be deleted when days > 0.
+  createJob({ id: "corrupt-date", kind: "task", cwd: "/repo", status: "finished" });
+  const corruptPath = paths("corrupt-date").meta;
+  const corruptRaw = JSON.parse(fs.readFileSync(corruptPath, "utf8"));
+  corruptRaw.createdAt = "not-a-date";
+  delete corruptRaw.finishedAt;
+  fs.writeFileSync(corruptPath, JSON.stringify(corruptRaw, null, 2));
+
+  // 2. Long-running job created 25 hours ago but finished 1 minute ago must survive pruneJobs(1).
+  const now = Date.now();
+  createJob({
+    id: "long-fresh-finish",
+    kind: "task",
+    cwd: "/repo",
+    status: "finished",
+    createdAt: new Date(now - 25 * 60 * 60 * 1000).toISOString(),
+    finishedAt: new Date(now - 60 * 1000).toISOString(),
+  });
+
+  // 3. Job finished 2 days ago should be pruned by pruneJobs(1).
+  createJob({
+    id: "old-finish",
+    kind: "task",
+    cwd: "/repo",
+    status: "finished",
+    createdAt: new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString(),
+    finishedAt: new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(),
+  });
+
+  assert.equal(pruneJobs(1), 1);
+  assert.ok(readMeta("corrupt-date"), "corrupt timestamp job must not be deleted by age prune");
+  assert.ok(readMeta("long-fresh-finish"), "recently finished long-running job must be kept");
+  assert.equal(readMeta("old-finish"), null, "job finished over 1 day ago must be removed");
+});
+
+test("updateMeta immediately reclaims a meta.lock left behind by a dead process", () => {
+  createJob({ id: "task-stale-lock", kind: "task", cwd: "/repo", status: "running", pid: process.pid });
+  const lockPath = path.join(paths("task-stale-lock").dir, "meta.lock");
+  fs.writeFileSync(lockPath, "999999999\n");
+
+  const start = Date.now();
+  const updated = updateMeta("task-stale-lock", { phase: "recovered" });
+  const elapsed = Date.now() - start;
+
+  assert.equal(updated.phase, "recovered");
+  assert.equal(fs.existsSync(lockPath), false, "meta.lock must be removed after update");
+  assert.ok(elapsed < 250, `dead-PID lock should be reclaimed immediately, took ${elapsed}ms`);
+});

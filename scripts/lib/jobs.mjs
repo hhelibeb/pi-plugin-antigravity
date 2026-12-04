@@ -183,6 +183,98 @@ export function readMeta(id) {
   }
 }
 
+const META_LOCK_STALE_MS = 5_000;
+const META_LOCK_WAIT_MS = 300;
+const WIN_RENAME_RETRIES = 5;
+const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_CELL, 0, 0, ms);
+}
+
+function renameSyncAtomic(src, dst) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (error) {
+      const retryable =
+        process.platform === "win32" &&
+        (error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY");
+      if (!retryable || attempt >= WIN_RENAME_RETRIES) throw error;
+      sleepSync(5 * 2 ** attempt);
+    }
+  }
+}
+
+/**
+ * Serialize read-modify-write transitions on a single job's `meta.json` using a
+ * short-lived exclusive lock file in the job directory.
+ * @template T
+ * @param {string} id
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function withMetaLock(id, fn) {
+  const target = paths(id);
+  fs.mkdirSync(target.dir, { recursive: true });
+  const lockPath = path.join(target.dir, "meta.lock");
+  const deadline = Date.now() + META_LOCK_WAIT_MS;
+  let acquired = false;
+  let delay = 2;
+
+  while (!acquired) {
+    try {
+      fs.writeFileSync(lockPath, `${process.pid}\n`, { flag: "wx" });
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        // Filesystem error (e.g. unwritable directory): let fn() surface or handle it.
+        break;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        let stale = ageMs > META_LOCK_STALE_MS;
+        if (!stale) {
+          // Reclaim immediately when the lock holder process is already dead (e.g. SIGKILL),
+          // avoiding a 5-second unlocked fallback window.
+          const raw = fs.readFileSync(lockPath, "utf8");
+          const match = /^(\d+)\r?\n$/.exec(raw);
+          if (match) {
+            const ownerPid = Number(match[1]);
+            if (ownerPid > 0 && ownerPid !== process.pid && !pidAlive(ownerPid)) {
+              stale = true;
+            }
+          }
+        }
+        if (stale) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // Lock disappeared between EEXIST and stat/read; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      sleepSync(delay);
+      delay = Math.min(delay * 2, 20);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch {
+        /* best effort cleanup */
+      }
+    }
+  }
+}
+
 /**
  * Atomically overwrite a job record, bumping updatedAt.
  * Uses a sibling temp file + rename so concurrent readers never observe
@@ -195,7 +287,7 @@ export function writeMeta(meta) {
   const tmp = path.join(target.dir, `meta.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
   try {
     fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
-    fs.renameSync(tmp, target.meta);
+    renameSyncAtomic(tmp, target.meta);
   } catch (error) {
     try {
       fs.rmSync(tmp, { force: true });
@@ -207,12 +299,36 @@ export function writeMeta(meta) {
   return meta;
 }
 
-/** Patch a job record in place; returns null when the job is gone. */
-export function updateMeta(id, patch) {
-  const meta = readMeta(id);
-  if (!meta) return null;
-  Object.assign(meta, patch);
-  return writeMeta(meta);
+/**
+ * Patch a job record in place under a per-job lock; returns null when the job is gone.
+ *
+ * Enforces terminal-state monotonicity by default: once `meta.status` is in
+ * `TERMINAL_STATES`, transitions to another status (or back to `controllable: true`)
+ * are refused and the on-disk terminal record is returned unchanged.
+ *
+ * @param {string} id
+ * @param {object} patch
+ * @param {{ onlyIfNonTerminal?: boolean, onlyIfStatus?: string[], allowTerminalTransition?: boolean }} [options]
+ */
+export function updateMeta(id, patch, options = {}) {
+  if (!isSafeJobId(id)) return null;
+  if (!fs.existsSync(paths(id).meta)) return null;
+  return withMetaLock(id, () => {
+    const meta = readMeta(id);
+    if (!meta) return null;
+    const isTerminal = TERMINAL_STATES.includes(meta.status);
+    if (options.onlyIfNonTerminal && isTerminal) return meta;
+    if (Array.isArray(options.onlyIfStatus) && !options.onlyIfStatus.includes(meta.status)) {
+      return meta;
+    }
+    if (isTerminal && !options.allowTerminalTransition) {
+      if ((patch.status !== undefined && patch.status !== meta.status) || patch.controllable === true) {
+        return meta;
+      }
+    }
+    Object.assign(meta, patch);
+    return writeMeta(meta);
+  });
 }
 
 function normalizeCwd(dir) {
@@ -269,41 +385,52 @@ export function newestJob(o = {}) {
 export function reconcile(meta, { staleNoPidMs = STALE_NO_PID_MS } = {}) {
   if (meta.status !== "running" && meta.status !== "starting") return meta;
 
-  /**
-   * `meta` may be a stale snapshot: the worker can write its terminal state
-   * between our read and this check. Re-read before overwriting and keep the
-   * on-disk terminal record (exitCode, sessionId, usage) if there is one.
-   */
-  const adoptTerminalFromDisk = () => {
-    const latest = readMeta(meta.id);
-    if (!latest || !TERMINAL_STATES.includes(latest.status)) return false;
+  const syncFrom = (latest) => {
     for (const key of Object.keys(meta)) delete meta[key];
     Object.assign(meta, latest);
-    return true;
+    return meta;
+  };
+
+  /**
+   * Re-read under the per-job meta lock before writing a failure transition so
+   * a finishing worker's terminal state (or freshly spawned live pid) is never
+   * overwritten by a stale snapshot.
+   */
+  const failUnderLock = (phase, checkStillDead) => {
+    if (!isSafeJobId(meta.id) || !fs.existsSync(paths(meta.id).meta)) return meta;
+    return withMetaLock(meta.id, () => {
+      const latest = readMeta(meta.id);
+      if (!latest) return meta;
+      if (TERMINAL_STATES.includes(latest.status) || !checkStillDead(latest)) {
+        return syncFrom(latest);
+      }
+      latest.status = "failed";
+      latest.phase = phase;
+      latest.finishedAt = latest.finishedAt || new Date().toISOString();
+      latest.controllable = false;
+      removeControlFile(meta.id);
+      writeMeta(latest);
+      return syncFrom(latest);
+    });
   };
 
   if (meta.pid) {
     if (!pidAlive(meta.pid)) {
-      if (adoptTerminalFromDisk()) return meta;
-      meta.status = "failed";
-      meta.phase = "process exited without reporting completion";
-      meta.finishedAt = meta.finishedAt || new Date().toISOString();
-      meta.controllable = false;
-      removeControlFile(meta.id);
-      writeMeta(meta);
+      return failUnderLock(
+        "process exited without reporting completion",
+        (latest) => Boolean(latest.pid) && !pidAlive(latest.pid),
+      );
     }
     return meta;
   }
 
   const stamp = Date.parse(meta.updatedAt || meta.createdAt);
   if (!Number.isFinite(stamp) || Date.now() - stamp > staleNoPidMs) {
-    if (adoptTerminalFromDisk()) return meta;
-    meta.status = "failed";
-    meta.phase = "failed before process started";
-    meta.finishedAt = meta.finishedAt || new Date().toISOString();
-    meta.controllable = false;
-    removeControlFile(meta.id);
-    writeMeta(meta);
+    return failUnderLock("failed before process started", (latest) => {
+      if (latest.pid) return !pidAlive(latest.pid);
+      const latestStamp = Date.parse(latest.updatedAt || latest.createdAt);
+      return !Number.isFinite(latestStamp) || Date.now() - latestStamp > staleNoPidMs;
+    });
   }
   return meta;
 }
@@ -468,9 +595,17 @@ export function pruneJobs(days = 14) {
     if (!isSafeJobId(name)) continue;
     const meta = readMeta(name);
     if (!meta) continue;
+    // Capture any pre-existing finishedAt before reconcile() stamps "now" onto
+    // dead zombie jobs so long-abandoned dead jobs still prune by their creation age,
+    // while legitimately long-running jobs prune by when they actually finished.
+    const priorFinishedAt = meta.finishedAt;
     reconcile(meta);
     if (meta.status === "running" || meta.status === "starting") continue;
-    if (days > 0 && Date.parse(meta.createdAt) > cutoff) continue;
+    if (days > 0) {
+      const ts = Date.parse(priorFinishedAt ?? meta.createdAt);
+      // Fail safe: never delete records with missing or corrupt timestamps when pruning by age.
+      if (!Number.isFinite(ts) || ts > cutoff) continue;
+    }
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     removed += 1;
   }
