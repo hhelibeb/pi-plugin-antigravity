@@ -9,11 +9,11 @@ Forward a coding, diagnosis, or research task to `pi-runner.mjs task`.
 
 ## Steps
 
-1. Resolve the `pi-runner.mjs` path (see the `pi` or `pi-cli-runtime` skill).
-2. Run a single command:
+1. Resolve `$RUNNER`: check `PI_SUBAGENT_RUNNER`, then `~/.gemini/config/plugins/pi/scripts/pi-runner.mjs` (Windows: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`), `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`, or fallback to `agy plugin list --json`.
+2. Run a single command with flags before `--` and the task text after `--` (quote multi-line or special-character prompts literally via POSIX single quotes / `<<'EOF'` or PowerShell single quotes / `@'...'@`):
 
    ```bash
-   node "$RUNNER" task "<task text>" [flags]
+   node "$RUNNER" task [flags] -- "<task text>"
    ```
 
 3. Return Pi's output verbatim.
@@ -23,8 +23,9 @@ Forward a coding, diagnosis, or research task to `pi-runner.mjs task`.
 - Default (no permission flags): read-only (excludes `edit,write,bash,powershell`; keeps user extensions/MCP available).
 - `--write`: include when the user wants Pi to edit or create files (keeps shell disabled).
 - `--shell`: include when commands (tests, scripts, git) are expected to run without `edit,write` (note: shell commands still run with OS user privileges). Combine `--write --shell` when both file edits and commands are needed.
-- `--resume-last`: continue the most recent Pi session in the current directory.
-- `--model <id>`: pass only when the user explicitly requests a specific model.
+- `--lean`: pass only when the user asks for a strict built-in allowlist without extensions or MCP.
+- `--resume-last` / `--session-id <id>`: continue the most recent Pi session in the current directory or a specific session ID.
+- `--model <id>`, `--thinking <level>`, `--timeout <sec>`, `--stall-warn <sec>`, `--output <file>`, `--quiet`: pass only when explicitly requested; never invent defaults or custom `--tools` lists.
 - `--background`: use only in standalone terminals; inside Antigravity, run in the foreground so `run_command` manages async execution reliably across Windows and POSIX.
 
 Preserve the user's task description verbatim.

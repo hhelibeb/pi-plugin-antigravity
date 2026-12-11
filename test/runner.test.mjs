@@ -1324,6 +1324,16 @@ test("stall warnings appear in status for silent running jobs and on live stderr
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stderr, /warning: possible stall/i);
 
+    // 1b. --quiet suppresses per-tool progress while keeping job ID, stall warnings, and summary footer.
+    const quietRes = box.run(["task", "--quiet", "--stall-warn", "1", "--", "-dash-prefixed slow step"], {
+      STUB_RPC_SCENARIO: "stall",
+    });
+    assert.equal(quietRes.status, 0, quietRes.stderr);
+    assert.match(quietRes.stderr, /\[pi-runner\] job task/);
+    assert.match(quietRes.stderr, /warning: possible stall/i);
+    assert.match(quietRes.stderr, /\[pi-runner\] done /);
+    assert.doesNotMatch(quietRes.stderr, /^[\u2022•·]/m);
+
     // 2. Status command flags a running job whose lastEventAt is stale.
     const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore", windowsHide: true });
     try {

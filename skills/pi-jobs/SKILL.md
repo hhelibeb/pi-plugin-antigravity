@@ -9,14 +9,14 @@ Inspect, steer, or manage recorded Pi runs in the local job store.
 
 ## Commands
 
-Resolve the `pi-runner.mjs` path (see the `pi` or `pi-cli-runtime` skill), then run the matching command:
+Resolve `$RUNNER`: check `PI_SUBAGENT_RUNNER`, then `~/.gemini/config/plugins/pi/scripts/pi-runner.mjs` (Windows: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`), `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`, or fallback to `agy plugin list --json`. Then run the matching command:
 
 | Intent | Command |
 | --- | --- |
 | List runs in the current directory (or all directories) | `node "$RUNNER" status [--all]` |
 | Inspect live phase, elapsed time, cost, and stall status | `node "$RUNNER" status <job-id>` |
-| Inject a mid-run steering instruction into a running RPC job | `node "$RUNNER" steer [job-id] "<instruction>"` |
-| Queue a follow-up instruction after the current run settles | `node "$RUNNER" follow-up [job-id] "<instruction>"` |
+| Inject a mid-run steering instruction into a running RPC job | `node "$RUNNER" steer [--job <id>] -- "<instruction>"` |
+| Queue a follow-up instruction after the current run settles | `node "$RUNNER" follow-up [--job <id>] -- "<instruction>"` |
 | Gracefully abort a running RPC job (preserves session) | `node "$RUNNER" abort [job-id]` |
 | Interrupt only a stuck bash command while keeping the turn alive | `node "$RUNNER" abort [job-id] --bash` |
 | Fetch final output of a finished run | `node "$RUNNER" result [job-id]` |
@@ -25,4 +25,4 @@ Resolve the `pi-runner.mjs` path (see the `pi` or `pi-cli-runtime` skill), then 
 | Inspect raw NDJSON event logs | `node "$RUNNER" log [job-id] --tail 40` |
 | Remove old finished jobs and temp prompts | `node "$RUNNER" prune [--days 14]` |
 
-Omitting `<job-id>` targets the newest matching run for the current directory (pass `--job <id>` to disambiguate). Return command output verbatim.
+Omitting `--job <id>` / `<job-id>` targets the newest matching run for the current directory. For multi-line `steer` or `follow-up` messages, pass `--stdin` and pipe the text on stdin. Return command output verbatim.

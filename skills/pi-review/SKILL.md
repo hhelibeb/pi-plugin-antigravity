@@ -9,11 +9,11 @@ Request a read-only code or design review through `pi-runner.mjs`.
 
 ## Steps
 
-1. Resolve the `pi-runner.mjs` path (see the `pi` or `pi-cli-runtime` skill).
-2. Choose the matching command:
-   - Uncommitted changes: `node "$RUNNER" review [focus]`
-   - Branch diff against a ref: `node "$RUNNER" review --base <ref> [focus]`
-   - Adversarial design review: `node "$RUNNER" adversarial-review [--base <ref>] [focus]`
+1. Resolve `$RUNNER`: check `PI_SUBAGENT_RUNNER`, then `~/.gemini/config/plugins/pi/scripts/pi-runner.mjs` (Windows: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`), `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`, or fallback to `agy plugin list --json`.
+2. Choose the matching command (put flags before `--` and any optional focus text after `--`, quoted literally):
+   - Uncommitted changes: `node "$RUNNER" review [-- "<focus>"]`
+   - Branch diff against a ref: `node "$RUNNER" review --base <ref> [-- "<focus>"]`
+   - Adversarial design review: `node "$RUNNER" adversarial-review [--base <ref>] [-- "<focus>"]`
 3. Run in the foreground inside Antigravity (so `run_command` handles long reviews asynchronously) and return Pi's review verbatim.
 
 Reviews are always read-only; never pass `--write`, `--shell`, or `--tools`.

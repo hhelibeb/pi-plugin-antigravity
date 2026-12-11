@@ -18,7 +18,7 @@
 
 插件包含三个组成部分：
 
-- **Skills（技能）**：`pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs`、`pi-cli-runtime`，通过 Antigravity 的渐进式披露按需加载。
+- **Skills（技能）**：`pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs`，通过 Antigravity 的渐进式披露按需加载；完整 CLI 契约位于 `skills/pi/references/cli-runtime.md`。
 - **子代理（Subagent）**：`pi-rescue`，可通过 `invoke_subagent` 转发复杂调试或实现任务。
 - **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，默认通过 `pi --mode rpc`（支持回退 `--mode json`）驱动 Pi，提供实时阶段/成本/卡死预警、运行中 `steer` / `follow-up` / `abort` 纠偏、分级工具边界与会话历史记录。
 
@@ -96,7 +96,7 @@ agy plugin install ./pi-plugin-antigravity
 agy plugin list
 ```
 
-执行 `agy plugin list` 应显示 `pi` 插件及其 6 个技能和 1 个子代理（`pi-rescue`）。后续更新执行 `git pull` 后重新运行 `agy plugin install ./pi-plugin-antigravity`；卸载执行 `agy plugin uninstall pi`。
+执行 `agy plugin list` 应显示 `pi` 插件及其 5 个技能和 1 个子代理（`pi-rescue`）。后续更新执行 `git pull` 后重新运行 `agy plugin install ./pi-plugin-antigravity`；卸载执行 `agy plugin uninstall pi`。
 
 ### 方式三：手动复制（全局或单个工作区）
 
@@ -109,7 +109,7 @@ mkdir -p path/to/project/.agents/plugins
 cp -r pi-plugin-antigravity path/to/project/.agents/plugins/pi
 ```
 
-重启 Antigravity 并运行 `/skills`，确认已发现 `pi`、`pi-setup`、`pi-review`、`pi-delegate`、`pi-jobs` 与 `pi-cli-runtime`。
+重启 Antigravity 并运行 `/skills`，确认已发现 `pi`、`pi-setup`、`pi-review`、`pi-delegate` 与 `pi-jobs`。
 
 ## 快速验证
 
@@ -231,7 +231,7 @@ agents/
   pi-rescue.md                   供 invoke_subagent 调用的转发子代理
 skills/
   pi/SKILL.md                    主入口技能与命令路由
-  pi-cli-runtime/SKILL.md        CLI 运行时规范
+  pi/references/cli-runtime.md   CLI 运行时规范（按需加载）
   pi-setup/SKILL.md              /pi-setup
   pi-review/SKILL.md             /pi-review
   pi-delegate/SKILL.md           /pi-delegate

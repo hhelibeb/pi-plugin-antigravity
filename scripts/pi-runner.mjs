@@ -518,7 +518,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
     logStream = null;
   }
 
-  if (jobId && !quiet && !asJson) {
+  if (jobId && !asJson) {
     warn(`job ${shortJobId(jobId)} (${invocation.mode})`);
   }
 
@@ -546,6 +546,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
     onEvent: (state, event) => {
       updateSnapshot(state, event);
     },
+    onStall: quiet && !asJson ? ({ warning }) => warn(`warning: possible stall (${warning})`) : null,
   };
 
   let result;
@@ -1573,7 +1574,7 @@ Options:
   --no-project-trust Ignore project-local files (pi's --no-approve)
   --output <file>    Also write the result text to a file (works with --background)
   --json             Machine-readable output (setup, status, result, review, task, steer, follow-up, abort)
-  --quiet            Suppress per-tool progress on stderr
+  --quiet            Suppress per-tool progress on stderr (keeps job ID, stall warnings, and summary footer)
   -h, --help         Show this help text
   -v, --version      Print runner version
 

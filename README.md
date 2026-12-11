@@ -18,7 +18,7 @@
 
 The plugin bundles:
 
-- **Skills** (`pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, `pi-cli-runtime`) loaded on demand through Antigravity progressive disclosure.
+- **Skills** (`pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`) loaded on demand through Antigravity progressive disclosure, with the full CLI contract bundled under `skills/pi/references/cli-runtime.md`.
 - **A forwarding subagent** (`pi-rescue`) for delegating substantial debugging or implementation tasks via `invoke_subagent`.
 - **A zero-dependency Node.js runner** (`scripts/pi-runner.mjs`) that drives `pi --mode rpc` (with `--mode json` fallback), streams live progress/cost/stall diagnostics, supports mid-run `steer` / `follow-up` / `abort`, enforces scoped tool boundaries, and records session history.
 
@@ -96,7 +96,7 @@ agy plugin install ./pi-plugin-antigravity
 agy plugin list
 ```
 
-`agy plugin list` should show `pi` with 6 skills and 1 agent (`pi-rescue`). Update later by running `git pull` followed by `agy plugin install ./pi-plugin-antigravity`, or remove with `agy plugin uninstall pi`.
+`agy plugin list` should show `pi` with 5 skills and 1 agent (`pi-rescue`). Update later by running `git pull` followed by `agy plugin install ./pi-plugin-antigravity`, or remove with `agy plugin uninstall pi`.
 
 ### Option 3: Manual copy (global or single workspace)
 
@@ -109,7 +109,7 @@ mkdir -p path/to/project/.agents/plugins
 cp -r pi-plugin-antigravity path/to/project/.agents/plugins/pi
 ```
 
-Restart Antigravity and run `/skills` to verify that `pi`, `pi-setup`, `pi-review`, `pi-delegate`, `pi-jobs`, and `pi-cli-runtime` are discovered.
+Restart Antigravity and run `/skills` to verify that `pi`, `pi-setup`, `pi-review`, `pi-delegate`, and `pi-jobs` are discovered.
 
 ## Quick start
 
@@ -231,7 +231,7 @@ agents/
   pi-rescue.md                   Forwarding subagent for invoke_subagent
 skills/
   pi/SKILL.md                    Main entry skill and command routing
-  pi-cli-runtime/SKILL.md        CLI runtime contract
+  pi/references/cli-runtime.md   CLI runtime contract (loaded on demand)
   pi-setup/SKILL.md              /pi-setup
   pi-review/SKILL.md             /pi-review
   pi-delegate/SKILL.md           /pi-delegate
