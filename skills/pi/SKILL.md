@@ -45,6 +45,7 @@ Place flags before `--` and free-form text after `--` so prompts or messages sta
 
 ## 3. Execution model
 
+- **Direct `run_command` vs `pi-rescue` subagent**: Run `pi-runner.mjs` directly via `run_command` for all commands (`setup`, `review`, `adversarial-review`, `task`, and job controls — multiple `run_command` calls can run in parallel). The `pi-rescue` subagent is strictly a task-only forwarding wrapper for `pi-runner.mjs task`; never route `setup`, `review`, `adversarial-review`, or job commands through `pi-rescue`.
 - **Prefer foreground execution inside Antigravity**: Long-running Pi tasks (refactors, reviews, `--write`/`--shell` work) can take several minutes. Run `pi-runner.mjs` in the foreground and let Antigravity's `run_command` background the command asynchronously and notify you upon completion.
 - **Mid-run steering & live status**: Runs default to Pi `--mode rpc` and register in the job store immediately at startup, so `status`, `log --summary`, `steer`, `follow-up`, and `abort [--bash]` work on both foreground and `--background` runs.
 - **Avoid `--background` inside Windows tool shells**: Closing a Windows `run_command` shell can terminate detached child processes before they finish. Reserve `--background` for standalone terminals or environments that preserve detached process trees.

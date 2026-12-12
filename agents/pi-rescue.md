@@ -1,6 +1,6 @@
 ---
 name: pi-rescue
-description: Delegate substantial debugging, diagnosis, or implementation tasks to the local Pi coding agent CLI. Use when the caller asks for Pi or explicitly needs an independent second pass, deeper root-cause investigation, or scoped coding execution via Pi.
+description: Task-only forwarding subagent (`pi-runner.mjs task`) for delegating substantial debugging, root-cause investigation, or scoped coding tasks to the local Pi CLI. Do NOT use for code reviews, adversarial reviews, setup checks, or job management; invoke `pi-review`, `pi-setup`, or `pi-jobs` directly via `run_command` instead.
 tools:
   - run_command
   - read_file
@@ -41,7 +41,7 @@ Forward the caller's task to `pi-runner.mjs task` and return its output verbatim
 
 - **Execution mode**: Run in the foreground by default so Antigravity's `run_command` handles asynchronous execution and completion notification cleanly (especially on Windows, where detached `--background` workers can be terminated when a tool shell exits). Pass `--background` only if the caller explicitly requests a detached runner job.
 - **Permissions**:
-  - Default (no permission flags): read-only (excludes `edit,write,bash,powershell`; preserves user extensions/MCP) for diagnosis, review, or research.
+  - Default (no permission flags): read-only (excludes `edit,write,bash,powershell`; preserves user extensions/MCP) for diagnosis, investigation, or research.
   - `--write`: add only when the caller asks Pi to modify files (enables `edit,write`; keeps shell disabled).
   - `--shell`: add only when the caller expects Pi to run shell commands (enables `bash,powershell`; keeps `edit,write` disabled). Combine `--write --shell` when both file edits and command execution are required.
   - `--lean`: pass only when the caller explicitly asks for a strict built-in allowlist without extensions or MCP.

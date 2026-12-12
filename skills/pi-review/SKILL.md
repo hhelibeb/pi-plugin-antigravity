@@ -1,6 +1,6 @@
 ---
 name: pi-review
-description: Run a read-only code review or adversarial design review with the local Pi coding agent for uncommitted changes or a branch diff.
+description: Run a read-only code review or adversarial design review with the local Pi coding agent for uncommitted changes or a branch diff. Invoke `pi-runner.mjs` directly via `run_command` (parallel calls supported); do not route through `pi-rescue`.
 ---
 
 # Review changes with Pi
@@ -14,6 +14,6 @@ Request a read-only code or design review through `pi-runner.mjs`.
    - Uncommitted changes: `node "$RUNNER" review [-- "<focus>"]`
    - Branch diff against a ref: `node "$RUNNER" review --base <ref> [-- "<focus>"]`
    - Adversarial design review: `node "$RUNNER" adversarial-review [--base <ref>] [-- "<focus>"]`
-3. Run in the foreground inside Antigravity (so `run_command` handles long reviews asynchronously) and return Pi's review verbatim.
+3. Run `pi-runner.mjs` directly via `run_command` in the foreground inside Antigravity (so `run_command` handles long reviews asynchronously; multiple `run_command` calls can run in parallel for multi-perspective reviews). Do not route reviews through the `pi-rescue` subagent. Return Pi's review verbatim.
 
 Reviews are always read-only; never pass `--write`, `--shell`, or `--tools`.

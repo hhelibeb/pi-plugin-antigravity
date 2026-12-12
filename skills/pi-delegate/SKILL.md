@@ -5,7 +5,7 @@ description: Delegate a bounded coding, debugging, or research task to the local
 
 # Delegate a task to Pi
 
-Forward a coding, diagnosis, or research task to `pi-runner.mjs task`.
+Forward a coding, diagnosis, or research task to `pi-runner.mjs task` directly via `run_command` (use the `pi-rescue` subagent only when you specifically want subagent delegation for a `task` run; never use `pi-rescue` for reviews, setup, or job management).
 
 ## Steps
 
