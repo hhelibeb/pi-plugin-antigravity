@@ -58,7 +58,7 @@ if (mode === "rpc") {
     settled = true;
     if (waitTimer) clearTimeout(waitTimer);
     if (!aborted) {
-      const parts = ["STUB ANSWER"];
+      const parts = [process.env.STUB_REPLY || "STUB ANSWER"];
       if (steers.length) parts.push("STEERED:" + steers.join("|"));
       if (followUps.length) parts.push("FOLLOWUP:" + followUps.join("|"));
       if (bashAborted) parts.push("BASH_ABORTED");
@@ -295,11 +295,12 @@ function sandbox() {
     });
   };
 
-  const run = (args, extraEnv = {}) =>
+  const run = (args, extraEnv = {}, input = undefined) =>
     spawnSync(process.execPath, [RUNNER, ...args], {
       cwd: dirs.repo,
       encoding: "utf8",
       env: makeEnv(extraEnv),
+      ...(input !== undefined ? { input } : {}),
       windowsHide: true,
     });
 
@@ -1322,6 +1323,7 @@ test("stall warnings appear in status for silent running jobs and on live stderr
     // 1. Live stderr stall warning when --stall-warn 1 expires during quiet stub run.
     const res = box.run(["task", "slow step", "--stall-warn", "1"], { STUB_RPC_SCENARIO: "stall" });
     assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /^→ /m);
     assert.match(res.stderr, /warning: possible stall/i);
 
     // 1b. --quiet suppresses per-tool progress while keeping job ID, stall warnings, and summary footer.
@@ -1332,7 +1334,8 @@ test("stall warnings appear in status for silent running jobs and on live stderr
     assert.match(quietRes.stderr, /\[pi-runner\] job task/);
     assert.match(quietRes.stderr, /warning: possible stall/i);
     assert.match(quietRes.stderr, /\[pi-runner\] done /);
-    assert.doesNotMatch(quietRes.stderr, /^[\u2022•·]/m);
+    assert.doesNotMatch(quietRes.stderr, /^→ /m);
+    assert.equal(box.stubPrompts().at(-1), "-dash-prefixed slow step");
 
     // 2. Status command flags a running job whose lastEventAt is stale.
     const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore", windowsHide: true });
@@ -1602,6 +1605,125 @@ test("mid-run stats query does not double-count or inflate resumed-session usage
     const finalMeta2 = JSON.parse(box.run(["status", active2.id, "--json"]).stdout);
     assert.equal(finalMeta2.usage.totalTokens, 50, `expected persisted meta usage 50, got ${finalMeta2.usage.totalTokens}`);
   } finally {
+    box.cleanup();
+  }
+});
+
+test("--job targets the requested job for status, result, log, cancel, abort, and --stdin controls without falling back to the newest job", async () => {
+  const box = sandbox();
+  let childA = null;
+  let childB = null;
+  let doneA = null;
+  let doneB = null;
+  try {
+    const first = box.run(["task", "--json", "--", "first task"], { STUB_REPLY: "FIRST_OUTPUT" });
+    assert.equal(first.status, 0, first.stderr);
+    const firstId = JSON.parse(first.stdout).jobId;
+    const firstShortId = `task\u2026${firstId.slice(-6)}`;
+
+    const second = box.run(["task", "--json", "--", "second task"], { STUB_REPLY: "SECOND_OUTPUT" });
+    assert.equal(second.status, 0, second.stderr);
+    const secondId = JSON.parse(second.stdout).jobId;
+    assert.notEqual(firstId, secondId);
+
+    // status --job=<short-id> targets the older job, not the newest one.
+    const st = box.run(["status", `--job=${firstShortId}`, "--json"]);
+    assert.equal(st.status, 0, st.stderr);
+    assert.equal(JSON.parse(st.stdout).id, firstId);
+
+    // result --job returns the older job's output, not SECOND_OUTPUT.
+    const res = box.run(["result", "--job", firstId]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /FIRST_OUTPUT/);
+    assert.doesNotMatch(res.stdout, /SECOND_OUTPUT/);
+
+    // log --job reads the older job's log.
+    const logRes = box.run(["log", "--job", firstId, "--tail", "50"]);
+    assert.equal(logRes.status, 0, logRes.stderr);
+    assert.match(logRes.stdout, /FIRST_OUTPUT/);
+    assert.doesNotMatch(logRes.stdout, /SECOND_OUTPUT/);
+
+    // Boolean flags with inline =value are rejected with exit 2.
+    for (const badBool of [["task", "--quiet=true", "--", "hi"], ["task", "--write=false", "--", "hi"]]) {
+      const r = box.run(badBool);
+      assert.equal(r.status, 2, `expected exit 2 for ${badBool.join(" ")}`);
+      assert.match(r.stderr, /unknown option/i);
+    }
+
+    // Space-separated empty/whitespace --job, empty positional, extra positionals, and conflicts all fail with exit 2.
+    for (const badArgs of [
+      ["status", "--job", ""],
+      ["status", "--job", "   "],
+      ["result", ""],
+      ["log", firstId, secondId],
+      ["status", secondId, "--job", firstId],
+      ["result", secondId, "--job", firstId],
+      ["log", secondId, "--job", firstId],
+    ]) {
+      const r = box.run(badArgs);
+      assert.equal(r.status, 2, `expected exit 2 for ${badArgs.join(" ")}, got ${r.status}: ${r.stderr}`);
+    }
+
+    // Spawn two live running jobs to verify cancel, abort, and steer --stdin never hit the wrong job.
+    childA = box.spawnAsync(["task", "--", "running job A"], { STUB_RPC_SCENARIO: "wait-abort" });
+    doneA = waitChild(childA);
+    const jobA = await waitForJob(box, (j) => j.status === "running" && j.controllable === true && j.prompt === "running job A");
+    assert.ok(jobA);
+
+    childB = box.spawnAsync(["task", "--", "running job B"], { STUB_RPC_SCENARIO: "wait-abort" });
+    doneB = waitChild(childB);
+    const jobB = await waitForJob(box, (j) => j.status === "running" && j.controllable === true && j.prompt === "running job B");
+    assert.ok(jobB);
+
+    // Empty --job, empty positional, extra positional, conflicting --job, and unknown --job must not cancel or abort either job.
+    for (const badCancel of [
+      ["cancel", "--job", ""],
+      ["cancel", "--job", "   "],
+      ["cancel", ""],
+      ["cancel", jobA.id, jobB.id],
+      ["cancel", jobB.id, "--job", jobA.id],
+      ["abort", jobB.id, "--job", jobA.id],
+    ]) {
+      const r = box.run(badCancel);
+      assert.equal(r.status, 2, `expected exit 2 for ${badCancel.join(" ")}, got ${r.status}: ${r.stderr}`);
+    }
+
+    const steerConflict = box.run(["steer", "--stdin", jobB.id, "--job", jobA.id], {}, "redirected\n");
+    assert.equal(steerConflict.status, 2, steerConflict.stderr);
+    assert.match(steerConflict.stderr, /conflicting job references/i);
+
+    const badCancel = box.run(["cancel", "--job", "task-missing-000000"]);
+    assert.equal(badCancel.status, 1);
+    assert.match(badCancel.stderr, /nothing cancelled/i);
+
+    // Cancel specifically the older running job via --job; newer jobB stays alive.
+    const cancelA = box.run(["cancel", "--job", jobA.id]);
+    assert.equal(cancelA.status, 0, cancelA.stderr);
+    assert.match(cancelA.stdout, new RegExp(jobA.id));
+    await doneA;
+    childA = null;
+
+    const metaA = JSON.parse(box.run(["status", "--job", jobA.id, "--json"]).stdout);
+    const metaB = JSON.parse(box.run(["status", "--job", jobB.id, "--json"]).stdout);
+    assert.equal(metaA.status, "cancelled");
+    assert.equal(metaB.status, "running");
+
+    const cancelB = box.run(["cancel", "--job", jobB.id]);
+    assert.equal(cancelB.status, 0, cancelB.stderr);
+    await doneB;
+    childB = null;
+  } finally {
+    for (const [child, done] of [
+      [childA, doneA],
+      [childB, doneB],
+    ]) {
+      if (child && child.exitCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        if (done) await done.catch(() => {});
+      }
+    }
     box.cleanup();
   }
 });

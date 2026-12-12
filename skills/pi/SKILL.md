@@ -15,9 +15,9 @@ Resolve the script path once per session and reuse it:
 - Global install:
   - POSIX: `$HOME/.gemini/config/plugins/pi/scripts/pi-runner.mjs`
   - Windows PowerShell: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`
-- Workspace or local clone:
-  - POSIX: `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`
-  - Windows PowerShell: `.\.agents\plugins\pi\scripts\pi-runner.mjs`, `.\plugins\pi\scripts\pi-runner.mjs`
+- Workspace install:
+  - POSIX: `.agents/plugins/pi/scripts/pi-runner.mjs`
+  - Windows PowerShell: `.\.agents\plugins\pi\scripts\pi-runner.mjs`
 - Fallback: run `agy plugin list --json`, read the `path` of the `pi` plugin, and use `<path>/scripts/pi-runner.mjs`.
 
 ## 2. Select the command
@@ -54,7 +54,7 @@ Place flags before `--` and free-form text after `--` so prompts or messages sta
 ## 4. Constraints
 
 - **Return Pi's output verbatim**: Present Pi's review or answer directly without rewriting, summarizing away details, or re-doing its work.
-- **One runner call per request**: Let `pi-runner.mjs` handle git scoping, prompt sizing, and output capture instead of pre-reading files for Pi.
+- **Let the runner handle scoping**: Let `pi-runner.mjs` handle git scoping, prompt sizing, and output capture instead of pre-reading files for Pi. Use one runner call per task; for multi-perspective read-only reviews, parallel `run_command` calls are supported.
 - **Least-privilege tool access**:
   - `review` and `adversarial-review` are locked to the strict `read,grep,find,ls` allowlist (`--write`, `--shell`, and `--tools` are ignored with a warning).
   - `task` defaults to read-only built-in tools (while keeping configured extensions and MCP tools available). Pass `--write` for file edits, `--shell` for command execution (without `edit,write`), or `--write --shell` for both.

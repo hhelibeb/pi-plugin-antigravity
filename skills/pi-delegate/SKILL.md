@@ -9,11 +9,13 @@ Forward a coding, diagnosis, or research task to `pi-runner.mjs task` directly v
 
 ## Steps
 
-1. Resolve `$RUNNER`: check `PI_SUBAGENT_RUNNER`, then `~/.gemini/config/plugins/pi/scripts/pi-runner.mjs` (Windows: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`), `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`, or fallback to `agy plugin list --json`.
-2. Run a single command with flags before `--` and the task text after `--` (quote multi-line or special-character prompts literally via POSIX single quotes / `<<'EOF'` or PowerShell single quotes / `@'...'@`):
+1. Resolve `$RUNNER`: check `PI_SUBAGENT_RUNNER`, then `~/.gemini/config/plugins/pi/scripts/pi-runner.mjs` (Windows: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`), `.agents/plugins/pi/scripts/pi-runner.mjs`, or fallback to `agy plugin list --json`.
+2. Run a single command with any needed flags before `--` and the task text after `--` (quote multi-line or special-character prompts literally via POSIX single quotes / `<<'EOF'` or PowerShell single quotes / `@'...'@`; never pass a literal `[flags]` placeholder):
 
    ```bash
-   node "$RUNNER" task [flags] -- "<task text>"
+   node "$RUNNER" task -- '<task text>'
+   # Example with permissions enabled:
+   node "$RUNNER" task --write --shell -- '<task text>'
    ```
 
 3. Return Pi's output verbatim.

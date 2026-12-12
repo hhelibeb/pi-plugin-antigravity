@@ -30,7 +30,7 @@
 
 ```mermaid
 flowchart LR
-  A["Antigravity 代理"] -->|"skill: pi / subagent: pi-rescue"| B["pi-runner.mjs"]
+  A["Antigravity 代理"] -->|"skills (run_command) / pi-rescue (task)"| B["pi-runner.mjs"]
   A -.->|"steer / follow-up / abort"| B
   B -->|"JSONL RPC (stdin)"| C["pi --mode rpc"]
   C -->|"JSONL 事件流 (stdout)"| B
@@ -134,14 +134,14 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | “检查 Pi 是否就绪” | `pi-runner.mjs setup` |
 | “用 Pi 审查我未提交的改动” | `review`（只读） |
 | “用 Pi 对比 main 分支审查当前改动” | `review --base main`（只读） |
-| “用 Pi 对当前方案做对抗性设计评审” | `adversarial-review "<关注点>"`（只读） |
-| “让 Pi 排查这个问题” | `task "<提示词>"`（默认只读） |
-| “让 Pi 直接修改文件修复问题” | `task "<提示词>" --write` |
-| “让 Pi 运行排查脚本或测试命令” | `task "<提示词>" --shell` |
-| “让 Pi 修复并运行测试” | `task "<提示词>" --write --shell` |
-| “继续上一次的 Pi 会话” | `task "<提示词>" --resume-last` |
-| “中途给正在运行的 Pi 任务纠偏” | `steer [job-id] "<纠偏指令>"` |
-| “给正在运行的 Pi 任务追加后续步骤” | `follow-up [job-id] "<后续指令>"` |
+| “用 Pi 对当前方案做对抗性设计评审” | `adversarial-review -- "<关注点>"`（只读） |
+| “让 Pi 排查这个问题” | `task -- "<提示词>"`（默认只读） |
+| “让 Pi 直接修改文件修复问题” | `task --write -- "<提示词>"` |
+| “让 Pi 运行排查脚本或测试命令” | `task --shell -- "<提示词>"` |
+| “让 Pi 修复并运行测试” | `task --write --shell -- "<提示词>"` |
+| “继续上一次的 Pi 会话” | `task --resume-last -- "<提示词>"` |
+| “中途给正在运行的 Pi 任务纠偏” | `steer [--job <id>] -- "<纠偏指令>"` |
+| “给正在运行的 Pi 任务追加后续步骤” | `follow-up [--job <id>] -- "<后续指令>"` |
 | “优雅中止当前 Pi 任务（或仅打断卡住的 bash）” | `abort [job-id] [--bash]` |
 | “查看 Pi 任务状态 / 摘要日志 / 结果 / 强杀” | `status` / `log --summary` / `result` / `cancel` |
 
@@ -186,7 +186,7 @@ pi.log        原始 NDJSON 事件流（前台与后台任务均实时记录；�
 output.txt    最终助手输出文本
 ```
 
-可通过 `status [--all]`、`steer [job-id] "<指令>"`、`follow-up [job-id] "<指令>"`、`abort [job-id] [--bash]`、`result [job-id]`、`log [job-id] --summary`、`cancel [job-id]` 与 `prune [--days 14]` 监控、纠偏或清理任务记录。`status` 显示的短任务 ID（如 `task…abc123`）可直接复制用于上述所有命令。
+可通过 `status [--all]`、`steer [--job <id>] -- "<指令>"`、`follow-up [--job <id>] -- "<指令>"`、`abort [job-id] [--bash]`、`result [job-id]`、`log [job-id] --summary`、`cancel [job-id]` 与 `prune [--days 14]` 监控、纠偏或清理任务记录。`status` 显示的短任务 ID（如 `task…abc123`）可直接复制用于上述所有命令。
 
 ## 超长提示词处理
 
@@ -218,7 +218,7 @@ output.txt    最终助手输出文本
 
 - **`Pi CLI: not found`**：确认 `pi` 已加入 `PATH`，或设置 `PI_BIN=/full/path/to/pi`。
 - **`Auth: unconfigured`**：Pi 尚未设置默认模型。运行 `pi` 并执行 `/model` 选择默认模型，或设置 `PI_SUBAGENT_MODEL=<provider>/<model>`。
-- **退出码 `2`（`unknown option` / `missing value`）**：运行 `node scripts/pi-runner.mjs --help` 查看支持的选项。同时支持 `--flag value` 与 `--flag=value`。
+- **退出码 `2`（`unknown option` / `missing value`）**：运行 `node scripts/pi-runner.mjs --help` 查看支持的选项。取值选项同时支持 `--flag value` 与 `--flag=value`（布尔开关不接受 `=值`）。
 - **Windows 下 `--background` 任务无日志即失败**：父工具 Shell 退出时终止了脱离的子进程。请去掉 `--background` 改为前台运行，由 Antigravity 托管异步执行。
 - **排查后台任务失败原因**：运行 `node scripts/pi-runner.mjs log <job-id> --tail 40` 或 `node scripts/pi-runner.mjs result <job-id>` 查看原始事件日志或 stderr。
 

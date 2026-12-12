@@ -30,7 +30,7 @@ No MCP server or private transport is required. `pi-runner.mjs` drives your loca
 
 ```mermaid
 flowchart LR
-  A["Antigravity Agent"] -->|"skill: pi / subagent: pi-rescue"| B["pi-runner.mjs"]
+  A["Antigravity Agent"] -->|"skills (run_command) / pi-rescue (task)"| B["pi-runner.mjs"]
   A -.->|"steer / follow-up / abort"| B
   B -->|"JSONL RPC (stdin)"| C["pi --mode rpc"]
   C -->|"JSONL events (stdout)"| B
@@ -134,14 +134,14 @@ node "$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs" setup
 | "Is Pi set up?" | `pi-runner.mjs setup` |
 | "Review my uncommitted changes with Pi" | `review` (read-only) |
 | "Review this branch against main with Pi" | `review --base main` (read-only) |
-| "Run an adversarial design review with Pi" | `adversarial-review "<focus>"` (read-only) |
-| "Ask Pi to investigate this issue" | `task "<prompt>"` (read-only) |
-| "Ask Pi to apply the fix" | `task "<prompt>" --write` |
-| "Ask Pi to run a diagnostic script or test command" | `task "<prompt>" --shell` |
-| "Ask Pi to fix the bug and run the tests" | `task "<prompt>" --write --shell` |
-| "Continue the last Pi session" | `task "<prompt>" --resume-last` |
-| "Steer a running Pi task mid-turn" | `steer [job-id] "<instruction>"` |
-| "Queue a follow-up for a running Pi task" | `follow-up [job-id] "<instruction>"` |
+| "Run an adversarial design review with Pi" | `adversarial-review -- "<focus>"` (read-only) |
+| "Ask Pi to investigate this issue" | `task -- "<prompt>"` (read-only) |
+| "Ask Pi to apply the fix" | `task --write -- "<prompt>"` |
+| "Ask Pi to run a diagnostic script or test command" | `task --shell -- "<prompt>"` |
+| "Ask Pi to fix the bug and run the tests" | `task --write --shell -- "<prompt>"` |
+| "Continue the last Pi session" | `task --resume-last -- "<prompt>"` |
+| "Steer a running Pi task mid-turn" | `steer [--job <id>] -- "<instruction>"` |
+| "Queue a follow-up for a running Pi task" | `follow-up [--job <id>] -- "<instruction>"` |
 | "Gracefully abort a running Pi task (or stuck bash)" | `abort [job-id] [--bash]` |
 | "Check Pi run status / summary log / result / kill" | `status` / `log --summary` / `result` / `cancel` |
 
@@ -186,7 +186,7 @@ pi.log        raw NDJSON event stream (foreground and background runs; noisy TUI
 output.txt    final assistant output
 ```
 
-Use `status [--all]`, `steer [job-id] "<msg>"`, `follow-up [job-id] "<msg>"`, `abort [job-id] [--bash]`, `result [job-id]`, `log [job-id] --summary`, `cancel [job-id]`, and `prune [--days 14]` to monitor, steer, and maintain runs. Short job IDs printed by `status` (e.g. `task…abc123`) can be pasted directly into any job command.
+Use `status [--all]`, `steer [--job <id>] -- "<msg>"`, `follow-up [--job <id>] -- "<msg>"`, `abort [job-id] [--bash]`, `result [job-id]`, `log [job-id] --summary`, `cancel [job-id]`, and `prune [--days 14]` to monitor, steer, and maintain runs. Short job IDs printed by `status` (e.g. `task…abc123`) can be pasted directly into any job command.
 
 ## Large prompts
 
@@ -218,7 +218,7 @@ When running in `--mode json`, OS command-line limits (32,767 characters on Wind
 
 - **`Pi CLI: not found`**: Verify `pi` is on `PATH`, or set `PI_BIN=/full/path/to/pi`.
 - **`Auth: unconfigured`**: Pi has no default model configured. Run `pi` and choose one with `/model`, or set `PI_SUBAGENT_MODEL=<provider>/<model>`.
-- **Exit code `2` (`unknown option` / `missing value`)**: Run `node scripts/pi-runner.mjs --help` to check valid flags. Both `--flag value` and `--flag=value` are supported.
+- **Exit code `2` (`unknown option` / `missing value`)**: Run `node scripts/pi-runner.mjs --help` to check valid flags. Value options accept both `--flag value` and `--flag=value` (boolean flags do not take `=value`).
 - **Background job failed with no log on Windows**: The parent tool shell terminated the detached worker on exit. Re-run without `--background` so Antigravity manages the run asynchronously.
 - **Inspecting a failed background job**: Run `node scripts/pi-runner.mjs log <job-id> --tail 40` or `node scripts/pi-runner.mjs result <job-id>` to view captured events or stderr.
 

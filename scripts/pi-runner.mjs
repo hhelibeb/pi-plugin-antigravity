@@ -203,6 +203,11 @@ export function parseArgv(argv) {
         missingValue.push(`--${name}`);
         continue;
       }
+      if (!next.trim()) {
+        missingValue.push(`--${name}`);
+        index += 1;
+        continue;
+      }
       flags[name] = next;
       index += 1;
       continue;
@@ -756,7 +761,7 @@ function launchBackground({ kind, prompt, invocation, flags, cwd }) {
     process.stdout.write(`Started pi ${kind} job ${id} (${invocation.mode})\n`);
     process.stdout.write(`  status:  node "${SELF}" status ${id}\n`);
     if (invocation.mode === "rpc") {
-      process.stdout.write(`  steer:   node "${SELF}" steer ${id} "<instruction>"\n`);
+      process.stdout.write(`  steer:   node "${SELF}" steer --job ${id} -- "<instruction>"\n`);
       process.stdout.write(`  abort:   node "${SELF}" abort ${id}\n`);
     }
     process.stdout.write(`  result:  node "${SELF}" result ${id}\n`);
@@ -857,7 +862,7 @@ function cmdReview(kind, rest, flags, cwd) {
 function cmdTask(rest, flags, cwd) {
   const prompt = rest.join(" ").trim();
   if (!prompt) {
-    process.stdout.write('No task text. Usage: task [--write] [--shell] [--background] "what to do"\n');
+    process.stdout.write('No task text. Usage: task [--write] [--shell] [--background] -- "what to do"\n');
     return 1;
   }
 
@@ -887,6 +892,43 @@ function resolveReference(reference) {
   return { id, error: null };
 }
 
+/**
+ * Resolve a job reference from either `--job <id>` or a positional `rest[0]`.
+ * Rejects empty positionals, extra positionals, and conflicting values instead
+ * of silently falling back to the newest job.
+ * @param {string[]} rest
+ * @param {Record<string, string | boolean>} flags
+ * @returns {{ id: string | null, error: string | null, code: number }}
+ */
+function resolveJobReference(rest, flags) {
+  if (rest.length > 1) {
+    return {
+      id: null,
+      error: `unexpected extra argument${rest.length > 2 ? "s" : ""}: ${rest.slice(1).join(" ")}`,
+      code: 2,
+    };
+  }
+  const explicitJob = flagString(flags, "job");
+  const hasPositional = rest.length === 1;
+  const positional = hasPositional ? String(rest[0] ?? "").trim() : "";
+  if (hasPositional && !positional) {
+    return {
+      id: null,
+      error: "job reference cannot be empty",
+      code: 2,
+    };
+  }
+  if (explicitJob && positional && explicitJob !== positional) {
+    return {
+      id: null,
+      error: `conflicting job references: --job "${explicitJob}" and "${positional}"`,
+      code: 2,
+    };
+  }
+  const resolved = resolveReference(explicitJob || positional);
+  return { ...resolved, code: resolved.error ? 1 : 0 };
+}
+
 function formatContextUsage(ctx) {
   if (!ctx || !Number.isFinite(ctx.contextWindow) || ctx.contextWindow <= 0) return null;
   const winK = Math.round(ctx.contextWindow / 1000);
@@ -899,10 +941,10 @@ function formatContextUsage(ctx) {
 
 function cmdStatus(rest, flags, cwd) {
   const all = flagBool(flags, "all");
-  const { id, error } = resolveReference(rest[0]);
+  const { id, error, code } = resolveJobReference(rest, flags);
   if (error) {
     warn(error);
-    return 1;
+    return code;
   }
   const nowMs = Date.now();
   const explicitStallMs = flagString(flags, "stall-warn") !== null ? resolveStallWarnMs(flags) : undefined;
@@ -1026,10 +1068,10 @@ function cmdStatus(rest, flags, cwd) {
 }
 
 function cmdResult(rest, flags, cwd) {
-  const { id, error } = resolveReference(rest[0]);
+  const { id, error, code } = resolveJobReference(rest, flags);
   if (error) {
     warn(error);
-    return 1;
+    return code;
   }
 
   const rawMeta = id ? readMeta(id) : newestJob({ cwd, status: TERMINAL_STATES });
@@ -1077,11 +1119,11 @@ function cmdResult(rest, flags, cwd) {
   return meta.status === "finished" ? 0 : 1;
 }
 
-async function cmdCancel(rest, cwd) {
-  const { id, error } = resolveReference(rest[0]);
+async function cmdCancel(rest, flags, cwd) {
+  const { id, error, code } = resolveJobReference(rest, flags);
   if (error) {
     warn(`${error} — nothing cancelled`);
-    return 1;
+    return code;
   }
 
   const rawMeta = id ? readMeta(id) : newestJob({ cwd, status: ["running", "starting"] });
@@ -1176,22 +1218,15 @@ async function resolveControlTarget(rest, flags, cwd, { needsMessage = false } =
   let id = null;
   let messageTokens = rest;
 
-  if (explicitJob) {
-    const resolved = resolveReference(explicitJob);
-    if (resolved.error) return { error: resolved.error };
+  if (!needsMessage || flagBool(flags, "stdin")) {
+    const resolved = resolveJobReference(rest, flags);
+    if (resolved.error) return { error: resolved.error, code: resolved.code };
     id = resolved.id;
-  } else if (!needsMessage) {
-    const resolved = resolveReference(rest[0]);
-    if (resolved.error) return { error: resolved.error };
-    id = resolved.id;
-    messageTokens = rest.slice(1);
-  } else if (flagBool(flags, "stdin")) {
-    if (rest[0]) {
-      const resolved = resolveReference(rest[0]);
-      if (resolved.error) return { error: resolved.error };
-      id = resolved.id;
-    }
     messageTokens = [];
+  } else if (explicitJob) {
+    const resolved = resolveReference(explicitJob);
+    if (resolved.error) return { error: resolved.error, code: 1 };
+    id = resolved.id;
   } else if (rest.length >= 2) {
     // Only treat the first word as a job reference when it LOOKS like one;
     // otherwise `steer review the auth flow` would swallow "review".
@@ -1249,7 +1284,7 @@ async function cmdControlMessage(action, rest, flags, cwd) {
   const target = await resolveControlTarget(rest, flags, cwd, { needsMessage: true });
   if (target.error) {
     warn(target.error);
-    return 1;
+    return target.code ?? 1;
   }
 
   const res = await sendControl(target.meta.id, { action, message: target.message });
@@ -1270,7 +1305,7 @@ async function cmdAbort(rest, flags, cwd) {
   const target = await resolveControlTarget(rest, flags, cwd, { needsMessage: false });
   if (target.error) {
     warn(target.error);
-    return 1;
+    return target.code ?? 1;
   }
 
   const bashOnly = flagBool(flags, "bash");
@@ -1294,10 +1329,10 @@ async function cmdAbort(rest, flags, cwd) {
 }
 
 function cmdLog(rest, flags, cwd) {
-  const { id: resolved, error } = resolveReference(rest[0]);
+  const { id: resolved, error, code } = resolveJobReference(rest, flags);
   if (error) {
     warn(error);
-    return 1;
+    return code;
   }
   const id = resolved || newestJob({ cwd })?.id;
   if (!id) {
@@ -1537,11 +1572,11 @@ Usage:
 
 Commands:
   setup [--json]                         Check pi install, auth, git and job storage
-  review [focus] [--base <ref>]          Read-only review of git changes
-  adversarial-review [focus]             Same, but challenges the design itself
-  task "<prompt>"                        Delegate a coding/research task to pi
-  steer [job-id] "<instruction>"         Inject a mid-run steering instruction into a running RPC job
-  follow-up [job-id] "<instruction>"     Queue a follow-up instruction after the current run settles
+  review [--base <ref>] [-- "<focus>"]          Read-only review of git changes
+  adversarial-review [--base <ref>] [-- "<focus>"]  Same, but challenges the design itself
+  task [options] -- "<prompt>"                  Delegate a coding/research task to pi
+  steer [--job <id>] -- "<instruction>"         Inject a mid-run steering instruction into a running RPC job
+  follow-up [--job <id>] -- "<instruction>"     Queue a follow-up instruction after the current run settles
   abort [job-id] [--bash]                Gracefully abort a running RPC job (or only its active bash tool)
   status [job-id] [--all] [--json]       List jobs or show live phase, cost, and stall warnings
   result [job-id] [--json]               Print a finished job's output
@@ -1556,7 +1591,7 @@ Options:
   --tools <list>     Explicit tool allowlist, overrides --write/--shell
   --mode <rpc|json>  Pi protocol mode (default: rpc; json for one-shot batch mode)
   --background       Detach as a background job and return its id
-  --job <id>         Explicit target job id for steer / follow-up / abort
+  --job <id>         Explicit target job id (status / result / log / cancel / steer / follow-up / abort)
   --stdin            Read steer / follow-up message text from stdin
   --bash             With abort: interrupt only the active bash command, keep the turn alive
   --keep-queue       With abort: keep queued steer / follow-up messages
@@ -1578,7 +1613,7 @@ Options:
   -h, --help         Show this help text
   -v, --version      Print runner version
 
-  Both \`--flag value\` and \`--flag=value\` forms are accepted.
+  Value options accept both \`--flag value\` and \`--flag=value\` (boolean flags do not take \`=value\`).
   Reviews are always read-only: --write, --shell and --tools are ignored there.
   Unknown options are rejected instead of being forwarded to pi.
 
@@ -1596,9 +1631,9 @@ Environment:
 Examples:
   node pi-runner.mjs setup
   node pi-runner.mjs review --base main
-  node pi-runner.mjs task "fix the failing test in tests/auth.test.js" --write
-  node pi-runner.mjs task "refactor the parser" --write --shell --background
-  node pi-runner.mjs steer "keep the public API intact and only fix the edge case"
+  node pi-runner.mjs task --write -- "fix the failing test in tests/auth.test.js"
+  node pi-runner.mjs task --write --shell --background -- "refactor the parser"
+  node pi-runner.mjs steer -- "keep the public API intact and only fix the edge case"
   node pi-runner.mjs abort --bash
   node pi-runner.mjs log --summary
 `,
@@ -1656,7 +1691,7 @@ async function main(argv) {
     case "result":
       return cmdResult(rest, flags, cwd);
     case "cancel":
-      return cmdCancel(rest, cwd);
+      return cmdCancel(rest, flags, cwd);
     case "log":
       return cmdLog(rest, flags, cwd);
     case "prune":

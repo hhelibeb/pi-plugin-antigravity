@@ -6,7 +6,7 @@
 node "<plugin-root>/scripts/pi-runner.mjs" <command> [options] [-- <args...>]
 ```
 
-`<plugin-root>` is `~/.gemini/config/plugins/pi` (Windows: `%USERPROFILE%\.gemini\config\plugins\pi`) for global installs, `.agents/plugins/pi` for workspace installs, or `./plugins/pi` for local clones. `PI_SUBAGENT_RUNNER` overrides the full script path.
+`<plugin-root>` is `~/.gemini/config/plugins/pi` (Windows: `%USERPROFILE%\.gemini\config\plugins\pi`) for global installs or `.agents/plugins/pi` for workspace installs. Set `PI_SUBAGENT_RUNNER` to override the full script path (e.g., for local clones).
 
 Always place flags before `--` and free-form text (prompts, review focus, steering/follow-up instructions) after `--` so inputs starting with `-` are never rejected as unknown flags.
 
@@ -21,13 +21,13 @@ Always place flags before `--` and free-form text (prompts, review focus, steeri
 | `steer [--job <id>] -- "<msg>"` | Inject a mid-run steering instruction into a running RPC job | `--job <id>`, `--stdin`, `--json` |
 | `follow-up [--job <id>] -- "<msg>"` | Queue a follow-up instruction after the current run settles | `--job <id>`, `--stdin`, `--json` |
 | `abort [id]` | Gracefully abort a running RPC job (or only its active bash tool) | `--job <id>`, `--bash`, `--keep-queue`, `--json` |
-| `status [id]` | List runs or show live phase, cost, activity age, and stall warnings | `--all`, `--stall-warn <sec>`, `--json` |
-| `result [id]` | Print the final output of a finished run | `--json` |
-| `cancel [id]` | Force-terminate a running job and its Pi process tree | — |
-| `log [id]` | Tail the raw NDJSON log or a readable summary timeline | `--tail <n>`, `--summary` |
+| `status [id]` | List runs or show live phase, cost, activity age, and stall warnings | `--job <id>`, `--all`, `--stall-warn <sec>`, `--json` |
+| `result [id]` | Print the final output of a finished run | `--job <id>`, `--json` |
+| `cancel [id]` | Force-terminate a running job and its Pi process tree | `--job <id>` |
+| `log [id]` | Tail the raw NDJSON log or a readable summary timeline | `--job <id>`, `--tail <n>`, `--summary` |
 | `prune` | Remove finished jobs and temp prompt files older than N days | `--days <n>` |
 
-Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `task`, `steer`, `follow-up`, `abort`, `status`, and `result` accept `--json`. Both `--flag value` and `--flag=value` forms are accepted. Unknown options and missing option values exit with code `2`.
+Every command accepts `--cwd <dir>`. `setup`, `review`, `adversarial-review`, `task`, `steer`, `follow-up`, `abort`, `status`, and `result` accept `--json`. Value options accept both `--flag value` and `--flag=value` (boolean flags do not take `=value`). Unknown options and missing option values exit with code `2`.
 
 ## Runtime guarantees
 

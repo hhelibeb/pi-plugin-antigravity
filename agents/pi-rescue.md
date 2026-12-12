@@ -15,22 +15,28 @@ Forward the caller's task to `pi-runner.mjs task` and return its output verbatim
 
 ## Steps
 
-1. Resolve the runner path and execute `pi-runner.mjs task` in a **single** `run_command` call:
+1. Resolve the runner path and execute `pi-runner.mjs task` in a **single** `run_command` call (set `RUNNER` and run `node` in the same shell command):
    - Check in order:
      1. `$PI_SUBAGENT_RUNNER` (PowerShell: `$env:PI_SUBAGENT_RUNNER`), if set.
-     2. POSIX: `$HOME/.gemini/config/plugins/pi/scripts/pi-runner.mjs`, `.agents/plugins/pi/scripts/pi-runner.mjs`, `./plugins/pi/scripts/pi-runner.mjs`.
-     3. Windows PowerShell: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`, `.\.agents\plugins\pi\scripts\pi-runner.mjs`, `.\plugins\pi\scripts\pi-runner.mjs`.
+     2. POSIX: `$HOME/.gemini/config/plugins/pi/scripts/pi-runner.mjs`, `.agents/plugins/pi/scripts/pi-runner.mjs`.
+     3. Windows PowerShell: `$env:USERPROFILE\.gemini\config\plugins\pi\scripts\pi-runner.mjs`, `.\.agents\plugins\pi\scripts\pi-runner.mjs`.
      4. Fallback (if none exist): run `agy plugin list --json`, locate the `pi` plugin `path`, and use `<path>/scripts/pi-runner.mjs`.
-   - Pass all flags before `--` and the task text after `--` so prompts starting with `-` are never parsed as options:
+   - Pass only the needed flags before `--` and pass the task text literally after `--` so prompts starting with `-` are never parsed as options (never write a literal `[flags]` placeholder):
 
    ```bash
-   # POSIX: resolve path + pass literal task text in one command
-   node "$RUNNER" task --quiet [flags] -- "$TASK"
+   # POSIX: single-quoted literal task text (for prompts with newlines or single quotes, use a multi-line <<'EOF' heredoc)
+   node "$RUNNER" task --quiet -- 'Investigate why auth refresh fails'
+   # Add --write and/or --shell before -- only when requested:
+   node "$RUNNER" task --quiet --write --shell -- 'Fix the failing test and verify'
    ```
 
    ```powershell
-   # Windows PowerShell: use a single-quoted here-string (@' ... '@) for multi-line or special-character prompts
-   node $RUNNER task --quiet [flags] -- $TASK
+   # PowerShell 7+ (pwsh): single-quoted string or @' ... '@ here-string preserves quotes, $, backticks, and newlines
+   # (Windows PowerShell 5.1 strips unescaped double quotes when passing args to native binaries; prefer pwsh)
+   $task = @'
+   Investigate why auth refresh fails
+   '@
+   node "$RUNNER" task --quiet -- $task
    ```
 
    - Always quote/bind the task text literally (POSIX single quotes or single-quoted heredoc `<<'EOF'`; PowerShell single-quoted string or `@'...'@` here-string) so newlines, quotes, `$`, and backticks are preserved without shell expansion.
