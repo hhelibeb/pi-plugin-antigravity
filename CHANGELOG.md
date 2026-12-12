@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-12
+
+### Changed
+
+- **Streamlined skills & clearer agent routing**: Consolidated the CLI runtime guide into `skills/pi/references/cli-runtime.md`, tightened skill instructions to reduce prompt overhead, clarified that `pi-rescue` is strictly for `task` delegation while `review` / `adversarial-review` run directly (including in parallel), and standardized `--` separator and literal quoting examples across POSIX and Windows PowerShell (`11167d4`, `a7fa23a`, `d8cfde3`).
+
+### Fixed
+
+- **Consistent `--job <id>` targeting & stricter CLI validation**: Supported `--job <id>` uniformly across `status`, `result`, `log`, `cancel`, `abort`, and `steer` / `follow-up` `--stdin`; rejected empty or whitespace-only flag values, conflicting or extra job arguments, and inline `=value` on boolean flags with exit code `2` so unset variables never fall back to the newest job (`d8cfde3`).
+- **Accurate `cancelled` status on POSIX `cancel` and `SIGINT`/`SIGTERM`**: Claimed the terminal `cancelled` state before signalling the target process and recorded `SIGINT` / `SIGTERM` terminations as `cancelled` (exiting `130` / `143`) rather than `failed`, preventing cancel/exit races on Linux and macOS (`e698422`).
+- **Preserved diagnostics under `--quiet`**: Kept the short job ID, stall warnings, and summary footer visible on stderr when `--quiet` suppresses per-tool progress lines (`11167d4`).
+
 ## [0.2.2] - 2026-12-04
 
 ### Fixed
