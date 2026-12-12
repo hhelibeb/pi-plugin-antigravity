@@ -1699,7 +1699,7 @@ test("--job targets the requested job for status, result, log, cancel, abort, an
     // Cancel specifically the older running job via --job; newer jobB stays alive.
     const cancelA = box.run(["cancel", "--job", jobA.id]);
     assert.equal(cancelA.status, 0, cancelA.stderr);
-    assert.match(cancelA.stdout, new RegExp(jobA.id));
+    assert.match(cancelA.stdout, new RegExp(`Cancelled ${jobA.id}`));
     await doneA;
     childA = null;
 
@@ -1710,8 +1710,11 @@ test("--job targets the requested job for status, result, log, cancel, abort, an
 
     const cancelB = box.run(["cancel", "--job", jobB.id]);
     assert.equal(cancelB.status, 0, cancelB.stderr);
+    assert.match(cancelB.stdout, new RegExp(`Cancelled ${jobB.id}`));
     await doneB;
     childB = null;
+    const metaBAfter = JSON.parse(box.run(["status", "--job", jobB.id, "--json"]).stdout);
+    assert.equal(metaBAfter.status, "cancelled");
   } finally {
     for (const [child, done] of [
       [childA, doneA],
@@ -1727,3 +1730,39 @@ test("--job targets the requested job for status, result, log, cancel, abort, an
     box.cleanup();
   }
 });
+
+test(
+  "foreground task receiving SIGTERM records cancelled status and exits 143 (POSIX)",
+  { skip: process.platform === "win32" },
+  async () => {
+    const box = sandbox();
+    let child = null;
+    let done = null;
+    try {
+      child = box.spawnAsync(["task", "--", "sigterm foreground job"], { STUB_RPC_SCENARIO: "wait-abort" });
+      done = waitChild(child);
+      const job = await waitForJob(
+        box,
+        (j) => j.status === "running" && j.controllable === true && j.prompt === "sigterm foreground job",
+      );
+      assert.ok(job);
+
+      child.kill("SIGTERM");
+      const outcome = await done;
+      child = null;
+
+      assert.equal(outcome.code, 143, outcome.stderr);
+      const meta = JSON.parse(box.run(["status", "--job", job.id, "--json"]).stdout);
+      assert.equal(meta.status, "cancelled");
+      assert.equal(meta.phase, "stopped by user");
+    } finally {
+      if (child && child.exitCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        if (done) await done.catch(() => {});
+      }
+      box.cleanup();
+    }
+  },
+);

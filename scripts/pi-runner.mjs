@@ -418,6 +418,7 @@ function createSnapshotUpdater(jobId, { throttleMs = 1000 } = {}) {
 /** Map a finished run result to its terminal status and phase description. */
 function terminalOutcome(result) {
   if (result.timedOut) return { status: "timed_out", phase: "timed out" };
+  if (result.terminatedBySignal) return { status: "cancelled", phase: "stopped by user" };
   if (result.aborted) return { status: "cancelled", phase: "aborted by user" };
   if (result.code === 0) return { status: "finished", phase: "completed" };
   return { status: "failed", phase: "pi exited non-zero" };
@@ -662,18 +663,20 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
   } else {
     if (captureOutput && text.trim()) {
       process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
-    } else if (captureOutput && !result.aborted) {
+    } else if (captureOutput && !result.aborted && !result.terminatedBySignal) {
       warn("pi returned no text");
     }
 
     const usage = formatUsage(finalUsage);
     const label = result.timedOut
       ? "timed out"
-      : result.aborted
-        ? "aborted"
-        : result.code === 0
-          ? "done"
-          : `pi exited ${result.code}`;
+      : result.terminatedBySignal
+        ? "cancelled"
+        : result.aborted
+          ? "aborted"
+          : result.code === 0
+            ? "done"
+            : `pi exited ${result.code}`;
     const footer = [
       label,
       formatDuration(durationMs),
@@ -1138,13 +1141,11 @@ async function cmdCancel(rest, flags, cwd) {
   }
 
   const live = liveStats(meta.id);
-  // SIGTERM first, SIGKILL after a grace period on POSIX, so a Pi (or child)
-  // that ignores SIGTERM cannot keep running orphaned in the background.
-  await Promise.all([
-    killTreeAndWait(meta.pid),
-    meta.childPid && meta.childPid !== meta.pid ? killTreeAndWait(meta.childPid) : Promise.resolve(),
-  ]);
-  removeControlFile(meta.id);
+  // Atomically claim the terminal `cancelled` state BEFORE sending signals so a
+  // foreground runner or background worker cannot race ahead and record `failed`
+  // when its child exits on SIGTERM. If the job finished just before this call,
+  // `onlyIfNonTerminal` preserves that terminal state and avoids signalling a
+  // finished (or recycled) PID.
   const updated = updateMeta(
     meta.id,
     {
@@ -1166,6 +1167,23 @@ async function cmdCancel(rest, flags, cwd) {
     process.stdout.write(`Job ${meta.id} is already ${updated.status}.\n`);
     return 0;
   }
+
+  removeControlFile(meta.id);
+  // SIGTERM first, SIGKILL after a grace period on POSIX, so a Pi (or child)
+  // that ignores SIGTERM cannot keep running orphaned in the background.
+  const targetPid = updated.pid ?? meta.pid;
+  const targetChildPid = updated.childPid ?? meta.childPid;
+  await Promise.all([
+    killTreeAndWait(targetPid),
+    targetChildPid && targetChildPid !== targetPid ? killTreeAndWait(targetChildPid) : Promise.resolve(),
+  ]);
+  // Re-check in case a child was spawned right before the runner exited, and
+  // remove any control.json written while the runner was tearing down.
+  const latestChildPid = readMeta(meta.id)?.childPid;
+  if (latestChildPid && latestChildPid !== targetPid && latestChildPid !== targetChildPid) {
+    await killTreeAndWait(latestChildPid);
+  }
+  removeControlFile(meta.id);
   process.stdout.write(`Cancelled ${meta.id}\n`);
   return 0;
 }
@@ -1478,7 +1496,7 @@ async function runJob(id) {
     }
 
     const finalUsage = effectiveUsage(result.state);
-    if (terminatedBySignal) {
+    if (terminatedBySignal || result.terminatedBySignal) {
       updateMeta(
         id,
         {

@@ -870,6 +870,7 @@ export function runPi({
         stderr: `failed to spawn pi: ${error.message}`,
         timedOut: false,
         aborted: false,
+        terminatedBySignal: null,
         signal: null,
       });
       return;
@@ -884,7 +885,9 @@ export function runPi({
       cancelEscalation = killTreeWithEscalation(child.pid);
     };
 
-    const onParentSignal = () => {
+    let parentSignal = null;
+    const onParentSignal = (sig) => {
+      parentSignal = sig;
       terminateChild();
     };
     const cleanupSignals = () => {
@@ -960,6 +963,7 @@ export function runPi({
         stderr: `${stderr}\nspawn error: ${error.message}`.trim(),
         timedOut,
         aborted: false,
+        terminatedBySignal: parentSignal,
         signal: null,
       });
     });
@@ -971,7 +975,8 @@ export function runPi({
       // Fold any in-flight turn usage so aborted/timed-out runs never drop usage.
       state.usage = effectiveUsage(state);
       state.currentTurnUsage = null;
-      const exitCode = code ?? (timedOut ? 124 : 1);
+      const signalExitCode = parentSignal === "SIGINT" ? 130 : parentSignal === "SIGTERM" ? 143 : 1;
+      const exitCode = parentSignal ? signalExitCode : (code ?? (timedOut ? 124 : 1));
       // Older Pi versions (or a failed JSON mode) fall back to plain stdout.
       if (!state.text && rawAll.trim()) state.text = rawAll.trim();
       finish({
@@ -981,6 +986,7 @@ export function runPi({
         stderr: stderr.trim(),
         timedOut,
         aborted: state.aborted,
+        terminatedBySignal: parentSignal,
         signal: signal || null,
       });
     });
@@ -1086,6 +1092,7 @@ export function runPiRpc({
         stderr: `failed to spawn pi: ${error.message}`,
         timedOut: false,
         aborted: false,
+        terminatedBySignal: null,
         signal: null,
       });
       return;
@@ -1104,7 +1111,9 @@ export function runPiRpc({
       cancelEscalation = killTreeWithEscalation(child.pid);
     };
 
-    const onParentSignal = () => {
+    let parentSignal = null;
+    const onParentSignal = (sig) => {
+      parentSignal = sig;
       terminateChild();
     };
     const cleanupSignals = () => {
@@ -1457,6 +1466,7 @@ export function runPiRpc({
         stderr: `${stderr}\nspawn error: ${error.message}`.trim(),
         timedOut,
         aborted: false,
+        terminatedBySignal: parentSignal,
         signal: null,
       });
     });
@@ -1476,6 +1486,7 @@ export function runPiRpc({
       state.aborted = wasAborted;
       let exitCode = code ?? (timedOut ? 124 : 1);
       if (timedOut) exitCode = 124;
+      else if (parentSignal) exitCode = parentSignal === "SIGINT" ? 130 : parentSignal === "SIGTERM" ? 143 : 1;
       else if (wasAborted) exitCode = 130;
       else if (promptFailed && exitCode === 0) exitCode = 1;
 
@@ -1486,6 +1497,7 @@ export function runPiRpc({
         stderr: stderr.trim(),
         timedOut,
         aborted: wasAborted,
+        terminatedBySignal: parentSignal,
         signal: signal || null,
       });
     });
