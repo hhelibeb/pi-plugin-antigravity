@@ -689,3 +689,30 @@ test("attachStdinControl flushes trailing commands on EOF without newline and ac
     ["abort", null],
   ]);
 });
+
+test("applyEvent tracks unrecovered assistant stopReason error and clears it on a later successful turn", () => {
+  const state = createRunState();
+  applyEvent(state, {
+    type: "turn_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "429 rate limited", content: [] },
+  });
+  assert.equal(state.lastAssistantStopReason, "error");
+  assert.equal(state.lastAssistantError, "429 rate limited");
+
+  // Subsequent successful turn clears the transient error.
+  applyEvent(state, {
+    type: "turn_end",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "recovered" }] },
+  });
+  assert.equal(state.lastAssistantStopReason, "stop");
+  assert.equal(state.lastAssistantError, null);
+  assert.equal(state.text, "recovered");
+
+  // agent_end also captures an unrecovered assistant error.
+  applyEvent(state, {
+    type: "agent_end",
+    messages: [{ role: "assistant", stopReason: "error", errorMessage: "401 invalid key", content: [] }],
+  });
+  assert.equal(state.lastAssistantStopReason, "error");
+  assert.equal(state.lastAssistantError, "401 invalid key");
+});

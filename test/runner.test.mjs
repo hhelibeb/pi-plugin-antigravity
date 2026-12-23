@@ -101,15 +101,24 @@ if (mode === "rpc") {
       return;
     }
     switch (cmd.type) {
-      case "get_state":
+      case "get_state": {
+        const autoRef = (process.env.STUB_AUTO_MODEL || "").trim();
+        let modelObj;
+        if (autoRef) {
+          const slash = autoRef.indexOf("/");
+          modelObj = slash !== -1
+            ? { provider: autoRef.slice(0, slash), id: autoRef.slice(slash + 1) }
+            : { id: autoRef };
+        }
         send({
           id: cmd.id,
           type: "response",
           command: "get_state",
           success: true,
-          data: { sessionId: "stub-session", isStreaming: !settled },
+          data: { sessionId: "stub-session", isStreaming: !settled, ...(modelObj ? { model: modelObj } : {}) },
         });
         break;
+      }
       case "get_session_stats": {
         const resumedTotal = Number(process.env.STUB_SESSION_STATS_TOKENS || 135);
         send({
@@ -146,6 +155,33 @@ if (mode === "rpc") {
         });
         if (scenario === "default") {
           finishRun();
+        } else if (scenario === "provider-error") {
+          settled = true;
+          const errMsg = "OpenAI API error (401): invalid_api_key";
+          send({
+            type: "turn_end",
+            message: { role: "assistant", stopReason: "error", errorMessage: errMsg, content: [] },
+          });
+          send({
+            type: "agent_end",
+            willRetry: false,
+            messages: [{ role: "assistant", stopReason: "error", errorMessage: errMsg, content: [] }],
+          });
+          send({ type: "agent_settled", aborted: false });
+        } else if (scenario === "retry-then-ok") {
+          send({
+            type: "turn_end",
+            message: { role: "assistant", stopReason: "error", errorMessage: "429 overloaded", content: [] },
+          });
+          send({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 10, errorMessage: "429 overloaded" });
+          send({ type: "auto_retry_end", success: true, attempt: 1 });
+          send({ type: "turn_start" });
+          send({
+            type: "turn_end",
+            message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "RECOVERED ANSWER" }] },
+          });
+          settled = true;
+          send({ type: "agent_settled", aborted: false });
         } else if (scenario === "recovered-tool-error") {
           send({ type: "extension_ui_request", id: "ui-status-1", method: "setStatus", statusKey: "tps", statusText: "42 tok/s" });
           send({ type: "extension_ui_request", id: "ui-status-2", method: "setStatus", statusKey: "tps", statusText: "45 tok/s" });
@@ -253,8 +289,23 @@ if (mode === "rpc") {
   }
 } else {
   send({ type: "session", id: "stub-session" });
-  send({ type: "tool_execution_start", toolName: "read", args: { path: "app.js" } });
-  send({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "STUB ANSWER" }] } });
+  if (process.env.STUB_JSON_SCENARIO === "provider-error") {
+    const errMsg = "OpenAI API error (401): invalid_api_key";
+    send({ type: "turn_start" });
+    send({
+      type: "turn_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: errMsg, content: [] },
+    });
+    send({
+      type: "agent_end",
+      willRetry: false,
+      messages: [{ role: "assistant", stopReason: "error", errorMessage: errMsg, content: [] }],
+    });
+    send({ type: "agent_settled", aborted: false });
+  } else {
+    send({ type: "tool_execution_start", toolName: "read", args: { path: "app.js" } });
+    send({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "STUB ANSWER" }] } });
+  }
 }
 `;
 
@@ -1766,3 +1817,82 @@ test(
     }
   },
 );
+
+test("provider errors in RPC and JSON streams fail non-zero instead of silently succeeding", () => {
+  const box = sandbox();
+  try {
+    const rpcRes = box.run(["task", "--json", "--", "hi"], { STUB_RPC_SCENARIO: "provider-error" });
+    assert.equal(rpcRes.status, 1);
+    const rpcOut = JSON.parse(rpcRes.stdout);
+    assert.equal(rpcOut.ok, false);
+    assert.equal(rpcOut.exitCode, 1);
+    assert.ok(rpcOut.errors.some((e) => e.includes("401")));
+
+    const rpcMeta = JSON.parse(box.run(["status", "--job", rpcOut.jobId, "--json"]).stdout);
+    assert.equal(rpcMeta.status, "failed");
+    assert.equal(rpcMeta.phase, "provider error");
+
+    const logSummary = box.run(["log", "--job", rpcOut.jobId, "--summary"]);
+    assert.match(logSummary.stdout, /\[turn 1\] error:.*401/);
+
+    const resultOut = box.run(["result", "--job", rpcOut.jobId]);
+    assert.equal(resultOut.status, 1);
+    assert.match(resultOut.stdout, /401/);
+
+    const jsonRes = box.run(["task", "--mode", "json", "--json", "--", "hi"], { STUB_JSON_SCENARIO: "provider-error" });
+    assert.equal(jsonRes.status, 1);
+    const jsonOut = JSON.parse(jsonRes.stdout);
+    assert.equal(jsonOut.ok, false);
+    assert.equal(jsonOut.exitCode, 1);
+    assert.ok(jsonOut.errors.some((e) => e.includes("401")));
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("transient provider error recovered by auto-retry still succeeds with exit 0", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["task", "--json", "--", "hi"], { STUB_RPC_SCENARIO: "retry-then-ok" });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.ok, true);
+    assert.equal(out.text, "RECOVERED ANSWER");
+    assert.deepEqual(out.errors, []);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("setup probes Pi auto-resolved default model when settings.json has no defaultModel", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["setup", "--json"], { STUB_AUTO_MODEL: "radius/deepseek-v4.1-flash" });
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.ready, true);
+    assert.equal(report.modelRef, "radius/deepseek-v4.1-flash");
+    assert.equal(report.auth.state, "ready");
+    const authCall = box.stubArgv().find((argv) => argv[0] === "auth");
+    assert.ok(authCall, "expected pi auth check invocation");
+    assert.equal(authCall[authCall.indexOf("--model") + 1], "radius/deepseek-v4.1-flash");
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("task --stdin reads multi-line prompts with quotes and Unicode losslessly and rejects mixing with positional text", () => {
+  const box = sandbox();
+  try {
+    const payload = 'Find "foo bar" and \'baz\' in $HOME\nline 2 with `backticks` and 中文 Unicode';
+    const res = box.run(["task", "--stdin"], {}, payload);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(box.stubPrompts().at(-1), payload);
+
+    const conflict = box.run(["task", "--stdin", "--", "extra"], {}, "from stdin");
+    assert.equal(conflict.status, 2);
+    assert.match(conflict.stderr, /cannot combine --stdin/);
+  } finally {
+    box.cleanup();
+  }
+});

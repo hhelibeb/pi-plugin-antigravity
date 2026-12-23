@@ -482,6 +482,8 @@ export function createRunState() {
     contextUsage: null,
     errors: [],
     toolErrors: [],
+    lastAssistantStopReason: null,
+    lastAssistantError: null,
     usage: emptyUsage(),
     currentTurnUsage: null,
     sessionStatsUsage: null,
@@ -639,6 +641,14 @@ export function applyEvent(state, event, nowMs = Date.now()) {
       if (message?.role === "assistant") {
         const text = textOf(message);
         if (text.trim()) state.text = text;
+        if (typeof message.stopReason === "string") {
+          state.lastAssistantStopReason = message.stopReason;
+          if (message.stopReason === "error") {
+            state.lastAssistantError = String(message.errorMessage || "assistant request failed");
+          } else {
+            state.lastAssistantError = null;
+          }
+        }
         if (message.usage) addUsage(state.usage, message.usage);
         else if (streamingUsage) addUsage(state.usage, streamingUsage);
       } else if (streamingUsage) {
@@ -700,6 +710,14 @@ export function applyEvent(state, event, nowMs = Date.now()) {
         if (messages[i]?.role === "assistant") {
           const text = textOf(messages[i]);
           if (text.trim()) state.text = text;
+          if (typeof messages[i].stopReason === "string") {
+            state.lastAssistantStopReason = messages[i].stopReason;
+            if (messages[i].stopReason === "error") {
+              state.lastAssistantError = String(messages[i].errorMessage || "assistant request failed");
+            } else {
+              state.lastAssistantError = null;
+            }
+          }
           break;
         }
       }
@@ -977,10 +995,13 @@ export function runPi({
       state.currentTurnUsage = null;
       const signalExitCode = parentSignal === "SIGINT" ? 130 : parentSignal === "SIGTERM" ? 143 : 1;
       const exitCode = parentSignal ? signalExitCode : (code ?? (timedOut ? 124 : 1));
+      const assistantFailed = finalizeAssistantError(state, { wasAborted: state.aborted, timedOut, parentSignal });
       // Older Pi versions (or a failed JSON mode) fall back to plain stdout.
       if (!state.text && rawAll.trim()) state.text = rawAll.trim();
+      let finalCode = timedOut && exitCode === 0 ? 124 : exitCode;
+      if (assistantFailed && finalCode === 0) finalCode = 1;
       finish({
-        code: timedOut && exitCode === 0 ? 124 : exitCode,
+        code: finalCode,
         state,
         stdout: rawAll,
         stderr: stderr.trim(),
@@ -1484,11 +1505,12 @@ export function runPiRpc({
 
       const wasAborted = state.aborted || abortAccepted || (pendingAborts > 0 && !state.settled);
       state.aborted = wasAborted;
+      const assistantFailed = finalizeAssistantError(state, { wasAborted, timedOut, parentSignal });
       let exitCode = code ?? (timedOut ? 124 : 1);
       if (timedOut) exitCode = 124;
       else if (parentSignal) exitCode = parentSignal === "SIGINT" ? 130 : parentSignal === "SIGTERM" ? 143 : 1;
       else if (wasAborted) exitCode = 130;
-      else if (promptFailed && exitCode === 0) exitCode = 1;
+      else if ((promptFailed || assistantFailed) && exitCode === 0) exitCode = 1;
 
       finish({
         code: exitCode,
@@ -1524,15 +1546,68 @@ export function runPiRpc({
   });
 }
 
+/**
+ * Record an unrecovered assistant error (`stopReason: "error"`) onto `state.errors`.
+ * Pi's JSON and RPC modes exit 0 even when the final assistant message failed,
+ * so callers must inspect the stream rather than trusting exit code 0 alone.
+ */
+function finalizeAssistantError(state, { wasAborted = false, timedOut = false, parentSignal = null } = {}) {
+  if (wasAborted || timedOut || parentSignal) return false;
+  if (state.lastAssistantStopReason !== "error") return false;
+  const message = state.lastAssistantError || "assistant request failed";
+  if (!state.errors.includes(message)) state.errors.push(message);
+  return true;
+}
+
 /** Helper for bounded synchronous probe invocations. */
-function runProbeSync(resolved, args) {
+function runProbeSync(resolved, args, input = undefined) {
   const spec = buildSpawnSpec(resolved, args);
   return spawnSync(spec.cmd, spec.args, {
     encoding: "utf8",
     windowsHide: true,
     windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    ...(input !== undefined ? { input } : {}),
     timeout: PROBE_TIMEOUT_MS,
   });
+}
+
+/**
+ * Fallback probe when neither `PI_SUBAGENT_MODEL` nor `settings.defaultModel` is
+ * set (e.g. Pi 1.11+ Radius auto-recommended models or env-var provider keys):
+ * ask an offline, isolated RPC process what default model Pi resolves.
+ * @param {ReturnType<typeof resolvePi>} resolved
+ * @returns {{ provider: string | null, modelRef: string } | null}
+ */
+function probeAutoResolvedModel(resolved) {
+  const probeArgs = [
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-approve",
+    "--offline",
+  ];
+  const res = runProbeSync(resolved, probeArgs, `${JSON.stringify({ id: "probe-1", type: "get_state" })}\n`);
+  if (res.error || !res.stdout) return null;
+  for (const rawLine of String(res.stdout).split(/\r?\n/)) {
+    const ev = parseEvent(rawLine);
+    if (ev?.type === "response" && ev.command === "get_state" && ev.success) {
+      const model = ev.data?.model;
+      if (model && typeof model.id === "string" && model.id.trim()) {
+        const provider = typeof model.provider === "string" && model.provider.trim() ? model.provider.trim() : null;
+        const id = model.id.trim();
+        return {
+          provider,
+          modelRef: id.includes("/") || !provider ? id : `${provider}/${id}`,
+        };
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -1560,7 +1635,14 @@ export function probeSetup() {
     };
   }
 
-  const { provider, modelRef } = resolveDefaultModel();
+  let { provider, modelRef } = resolveDefaultModel();
+  if (!modelRef && !provider) {
+    const auto = probeAutoResolvedModel(resolved);
+    if (auto) {
+      provider = auto.provider;
+      modelRef = auto.modelRef;
+    }
+  }
   const baseAuthArgs = ["auth", "check", "--json"];
   if (modelRef) baseAuthArgs.push("--model", modelRef);
   else if (provider) baseAuthArgs.push("--provider", provider);

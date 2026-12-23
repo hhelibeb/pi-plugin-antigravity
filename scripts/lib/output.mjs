@@ -150,6 +150,12 @@ export function formatLogSummary(content, limit = 40) {
       case "turn_end": {
         const msg = event.message;
         if (msg?.role === "assistant") {
+          if (msg.stopReason === "error") {
+            lines.push(
+              `[turn ${Math.max(1, turn)}] error: ${oneLine(msg.errorMessage || "assistant request failed", 120)}`,
+            );
+            break;
+          }
           const usage = msg.usage
             ? formatUsage({
                 input: Number(msg.usage.input || 0),

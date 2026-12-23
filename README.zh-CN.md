@@ -88,7 +88,16 @@ npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/downlo
 pi-plugin-antigravity
 ```
 
-### 方式二：克隆仓库后使用 `agy` CLI 安装
+### 方式二：使用 `agy` CLI 安装（GitHub 链接或本地克隆）
+
+在 `agy` `1.6.2` 及以上版本中，可直接通过 GitHub 仓库 URL 一键安装与覆盖升级（也可在 Antigravity 对话内直接运行 `/plugin install https://github.com/hhelibeb/pi-plugin-antigravity`）：
+
+```bash
+agy plugin install https://github.com/hhelibeb/pi-plugin-antigravity
+agy plugin list
+```
+
+重复执行同一条 `agy plugin install` 命令即可原地覆盖升级。若使用较旧版本 `agy` 或本地源码目录：
 
 ```bash
 git clone https://github.com/hhelibeb/pi-plugin-antigravity.git
@@ -96,7 +105,7 @@ agy plugin install ./pi-plugin-antigravity
 agy plugin list
 ```
 
-执行 `agy plugin list` 应显示 `pi` 插件及其 5 个技能和 1 个子代理（`pi-rescue`）。后续更新执行 `git pull` 后重新运行 `agy plugin install ./pi-plugin-antigravity`；卸载执行 `agy plugin uninstall pi`。
+执行 `agy plugin list` 应显示 `pi` 插件及其 5 个技能和 1 个子代理（`pi-rescue`）；卸载执行 `agy plugin uninstall pi`。
 
 ### 方式三：手动复制（全局或单个工作区）
 

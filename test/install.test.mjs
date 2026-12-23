@@ -26,6 +26,10 @@ if (process.env.AGY_STUB_LOG) {
   }
   fs.appendFileSync(process.env.AGY_STUB_LOG, JSON.stringify(entry) + "\\n");
 }
+if (process.env.AGY_STUB_NOT_INSTALLED === "1" && argv[0] === "plugin" && argv[1] === "uninstall") {
+  process.stderr.write('Error: error uninstalling plugin: plugin "' + (argv[2] || "pi") + '" is not installed\\n');
+  process.exit(1);
+}
 if (process.env.AGY_STUB_FAIL === "1") {
   process.stderr.write("stub agy failure\\n");
   process.exit(1);
@@ -133,7 +137,7 @@ test("help, version, unknown flags, and mutually exclusive options exit cleanly"
 test("global install uses agy CLI when available and stages only clean plugin files", () => {
   const box = sandbox();
   try {
-    const res = box.run(["--json"], { AGY_BIN: box.agyStub });
+    const res = box.run(["--json"], { AGY_BIN: box.agyStub, ANTIGRAVITY_CONFIG_DIR: "" });
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
     assert.equal(out.ok, true);
@@ -149,11 +153,45 @@ test("global install uses agy CLI when available and stages only clean plugin fi
     assert.equal(calls[0].hasTestDir, false);
     assert.equal(calls[0].hasGitDir, false);
 
-    const rm = box.run(["uninstall", "--json"], { AGY_BIN: box.agyStub });
+    const rm = box.run(["uninstall", "--json"], { AGY_BIN: box.agyStub, ANTIGRAVITY_CONFIG_DIR: "" });
     assert.equal(rm.status, 0, rm.stderr);
     const rmOut = JSON.parse(rm.stdout);
     assert.equal(rmOut.method, "agy");
+    assert.equal(rmOut.removed, true);
     assert.deepEqual(box.agyCalls()[1].argv, ["plugin", "uninstall", "pi"]);
+
+    // agy 1.6.2+ exits 1 when uninstalling a plugin that is not installed; treat as idempotent.
+    const rmAgain = box.run(["uninstall", "--json"], {
+      AGY_BIN: box.agyStub,
+      ANTIGRAVITY_CONFIG_DIR: "",
+      AGY_STUB_NOT_INSTALLED: "1",
+    });
+    assert.equal(rmAgain.status, 0, rmAgain.stderr);
+    const rmAgainOut = JSON.parse(rmAgain.stdout);
+    assert.equal(rmAgainOut.ok, true);
+    assert.equal(rmAgainOut.method, "agy");
+    assert.equal(rmAgainOut.removed, false);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test("ANTIGRAVITY_CONFIG_DIR bypasses agy CLI and installs/uninstalls directly into the custom config dir", () => {
+  const box = sandbox();
+  try {
+    const res = box.run(["--json"], { AGY_BIN: box.agyStub });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.method, "copy");
+    assert.equal(out.target, path.join(box.config, "plugins", "pi"));
+    assert.equal(box.agyCalls().length, 0, "agy CLI must not run when ANTIGRAVITY_CONFIG_DIR is set");
+    assert.equal(fs.existsSync(path.join(box.config, "plugins", "pi", "plugin.json")), true);
+
+    const rm = box.run(["uninstall", "--json"], { AGY_BIN: box.agyStub });
+    assert.equal(rm.status, 0, rm.stderr);
+    assert.equal(JSON.parse(rm.stdout).method, "copy");
+    assert.equal(box.agyCalls().length, 0);
+    assert.equal(fs.existsSync(path.join(box.config, "plugins", "pi")), false);
   } finally {
     box.cleanup();
   }
@@ -162,7 +200,7 @@ test("global install uses agy CLI when available and stages only clean plugin fi
 test("failing agy CLI reports error and suggests --copy without silently overwriting", () => {
   const box = sandbox();
   try {
-    const res = box.run([], { AGY_BIN: box.agyStub, AGY_STUB_FAIL: "1" });
+    const res = box.run([], { AGY_BIN: box.agyStub, ANTIGRAVITY_CONFIG_DIR: "", AGY_STUB_FAIL: "1" });
     assert.equal(res.status, 1);
     assert.match(res.stderr, /agy plugin install.*failed/);
     assert.match(res.stderr, /--copy/);
@@ -250,7 +288,7 @@ test("global install runs an agy .cmd shim located in a path with spaces (Window
     const shim = path.join(shimDir, "agy shim.cmd");
     fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${box.agyStub}" %*\r\n`);
 
-    const res = box.run(["--json"], { AGY_BIN: shim });
+    const res = box.run(["--json"], { AGY_BIN: shim, ANTIGRAVITY_CONFIG_DIR: "" });
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
     assert.equal(out.ok, true);

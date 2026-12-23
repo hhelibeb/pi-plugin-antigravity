@@ -421,6 +421,7 @@ function terminalOutcome(result) {
   if (result.terminatedBySignal) return { status: "cancelled", phase: "stopped by user" };
   if (result.aborted) return { status: "cancelled", phase: "aborted by user" };
   if (result.code === 0) return { status: "finished", phase: "completed" };
+  if (result.state?.lastAssistantStopReason === "error") return { status: "failed", phase: "provider error" };
   return { status: "failed", phase: "pi exited non-zero" };
 }
 
@@ -617,6 +618,7 @@ async function runForeground({ kind, prompt, invocation, flags, cwd, captureOutp
           followUpsSent: result.state.followUpsSent,
           usage: finalUsage,
           ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
+          ...(result.state.errors.length ? { errors: result.state.errors.slice(-5) } : {}),
           ...(outputFileError ? { outputFileError } : {}),
           finishedAt,
           stderr: result.stderr ? result.stderr.slice(-4000) : null,
@@ -862,10 +864,24 @@ function cmdReview(kind, rest, flags, cwd) {
   return flagBool(flags, "background") ? launchBackground(payload) : runForeground(payload);
 }
 
-function cmdTask(rest, flags, cwd) {
-  const prompt = rest.join(" ").trim();
+async function cmdTask(rest, flags, cwd) {
+  let prompt = "";
+  if (flagBool(flags, "stdin")) {
+    if (rest.length > 0) {
+      warn("cannot combine --stdin with positional task text");
+      return 2;
+    }
+    const stdinResult = await readStdinText();
+    if (stdinResult.error) {
+      warn(stdinResult.error);
+      return 1;
+    }
+    prompt = stdinResult.text.trim();
+  } else {
+    prompt = rest.join(" ").trim();
+  }
   if (!prompt) {
-    process.stdout.write('No task text. Usage: task [--write] [--shell] [--background] -- "what to do"\n');
+    process.stdout.write('No task text. Usage: task [--write] [--shell] [--background] [--stdin | -- "what to do"]\n');
     return 1;
   }
 
@@ -1092,6 +1108,9 @@ function cmdResult(rest, flags, cwd) {
 
   if (!text.trim()) {
     process.stdout.write(`Job ${meta.id} (${meta.status}) produced no output.\n`);
+    if (Array.isArray(meta.errors) && meta.errors.length) {
+      process.stdout.write(`\nErrors:\n${meta.errors.join("\n")}\n`);
+    }
     const tail = tailLog(meta.id, 10);
     if (tail) process.stdout.write(`\nLast log lines:\n${tail}\n`);
     // A run that died before pi started (bad argv, missing binary) leaves no
@@ -1118,6 +1137,9 @@ function cmdResult(rest, flags, cwd) {
       .filter(Boolean)
       .join(" \u00b7 "),
   );
+  if (meta.status !== "finished" && Array.isArray(meta.errors) && meta.errors.length) {
+    warn(`errors: ${meta.errors.join("; ")}`);
+  }
   if (meta.outputFileError) warn(meta.outputFileError);
   return meta.status === "finished" ? 0 : 1;
 }
@@ -1191,7 +1213,7 @@ async function cmdCancel(rest, flags, cwd) {
 const MAX_STDIN_CONTROL_BYTES = 1024 * 1024; // 1 MiB
 
 /**
- * Read UTF-8 text from piped stdin (used by `--stdin` on `steer` / `follow-up`).
+ * Read UTF-8 text from piped stdin (used by `--stdin` on `task` / `steer` / `follow-up`).
  * Fails fast on an interactive TTY instead of hanging waiting for EOF.
  */
 function readStdinText() {
@@ -1542,6 +1564,7 @@ async function runJob(id) {
         followUpsSent: result.state.followUpsSent,
         usage: finalUsage,
         ...(result.state.contextUsage ? { contextUsage: result.state.contextUsage } : {}),
+        ...(result.state.errors.length ? { errors: result.state.errors.slice(-5) } : {}),
         finishedAt: new Date().toISOString(),
         stderr: result.stderr ? result.stderr.slice(-4000) : null,
       },
@@ -1610,7 +1633,7 @@ Options:
   --mode <rpc|json>  Pi protocol mode (default: rpc; json for one-shot batch mode)
   --background       Detach as a background job and return its id
   --job <id>         Explicit target job id (status / result / log / cancel / steer / follow-up / abort)
-  --stdin            Read steer / follow-up message text from stdin
+  --stdin            Read task / steer / follow-up text from stdin
   --bash             With abort: interrupt only the active bash command, keep the turn alive
   --keep-queue       With abort: keep queued steer / follow-up messages
   --summary          With log: render a compact human-readable timeline instead of raw NDJSON

@@ -31,12 +31,14 @@ Forward the caller's task to `pi-runner.mjs task` and return its output verbatim
    ```
 
    ```powershell
-   # PowerShell 7+ (pwsh): single-quoted string or @' ... '@ here-string preserves quotes, $, backticks, and newlines
-   # (Windows PowerShell 5.1 strips unescaped double quotes when passing args to native binaries; prefer pwsh)
+   # Windows PowerShell (5.1 and 7+): set UTF-8 $OutputEncoding (PS 5.1 defaults to ASCII, which
+   # corrupts non-ASCII text on pipes) and pipe a single-quoted here-string via --stdin so
+   # double quotes, $, backticks, newlines, and Unicode are preserved losslessly
+   $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
    $task = @'
    Investigate why auth refresh fails
    '@
-   node "$RUNNER" task --quiet -- $task
+   $task | node "$RUNNER" task --quiet --stdin
    ```
 
    - Always quote/bind the task text literally (POSIX single quotes or single-quoted heredoc `<<'EOF'`; PowerShell single-quoted string or `@'...'@` here-string) so newlines, quotes, `$`, and backticks are preserved without shell expansion.

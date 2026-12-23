@@ -144,6 +144,10 @@ export function configRoot(env = process.env) {
   return path.join(os.homedir(), ".gemini", "config");
 }
 
+function hasCustomConfigDir(env = process.env) {
+  return Boolean((env.ANTIGRAVITY_CONFIG_DIR || "").trim());
+}
+
 /** Resolve install scope and destination directory. */
 export function resolveTarget({ flags, cwd, pluginName, env = process.env }) {
   const wantGlobal = flagBool(flags, "global");
@@ -342,7 +346,7 @@ function cmdInstall(flags, cwd, env = process.env) {
   }
 
   const { scope, targetDir } = resolvedTarget;
-  const forceCopy = flagBool(flags, "copy");
+  const forceCopy = flagBool(flags, "copy") || hasCustomConfigDir(env);
   const asJson = flagBool(flags, "json");
 
   if (scope === "global" && !forceCopy) {
@@ -423,7 +427,7 @@ function cmdUninstall(flags, cwd, env = process.env) {
   }
 
   const { scope, targetDir } = resolvedTarget;
-  const forceCopy = flagBool(flags, "copy");
+  const forceCopy = flagBool(flags, "copy") || hasCustomConfigDir(env);
   const asJson = flagBool(flags, "json");
 
   if (scope === "global" && !forceCopy) {
@@ -436,6 +440,23 @@ function cmdUninstall(flags, cwd, env = process.env) {
       const res = runAgy(agy, ["plugin", "uninstall", manifest.name]);
       if (res.status !== 0) {
         const detail = (res.stderr || res.stdout || "").trim() || `exit code ${res.status}`;
+        if (/\bnot installed\b/i.test(detail)) {
+          const payload = {
+            ok: true,
+            action: "uninstall",
+            method: "agy",
+            scope,
+            plugin: manifest.name,
+            target: targetDir,
+            removed: false,
+          };
+          if (asJson) {
+            process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+          } else {
+            process.stdout.write(`Plugin ${manifest.name} is not installed.\n`);
+          }
+          return 0;
+        }
         warn(`\`agy plugin uninstall ${manifest.name}\` failed (${detail}). Re-run with --copy to remove ${targetDir} directly.`);
         return 1;
       }
@@ -446,6 +467,7 @@ function cmdUninstall(flags, cwd, env = process.env) {
         scope,
         plugin: manifest.name,
         target: targetDir,
+        removed: true,
       };
       if (asJson) {
         process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -541,7 +563,7 @@ Options:
 
 Environment:
   AGY_BIN                Explicit path to the \`agy\` CLI binary
-  ANTIGRAVITY_CONFIG_DIR Override global Antigravity config dir (default: ~/.gemini/config)
+  ANTIGRAVITY_CONFIG_DIR Override global Antigravity config dir (uses direct copy; default: ~/.gemini/config)
 
 Examples:
   npx github:hhelibeb/pi-plugin-antigravity

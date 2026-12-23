@@ -88,7 +88,16 @@ npm install -g https://github.com/hhelibeb/pi-plugin-antigravity/releases/downlo
 pi-plugin-antigravity
 ```
 
-### Option 2: `agy` CLI from a local clone
+### Option 2: `agy` CLI (GitHub URL or local clone)
+
+With `agy` `1.6.2` or newer, you can install and upgrade directly from GitHub (or run `/plugin install https://github.com/hhelibeb/pi-plugin-antigravity` inside Antigravity):
+
+```bash
+agy plugin install https://github.com/hhelibeb/pi-plugin-antigravity
+agy plugin list
+```
+
+Re-running the same `agy plugin install` command replaces the existing installation in place. On older `agy` versions or from a local checkout:
 
 ```bash
 git clone https://github.com/hhelibeb/pi-plugin-antigravity.git
@@ -96,7 +105,7 @@ agy plugin install ./pi-plugin-antigravity
 agy plugin list
 ```
 
-`agy plugin list` should show `pi` with 5 skills and 1 agent (`pi-rescue`). Update later by running `git pull` followed by `agy plugin install ./pi-plugin-antigravity`, or remove with `agy plugin uninstall pi`.
+`agy plugin list` should show `pi` with 5 skills and 1 agent (`pi-rescue`). Remove it anytime with `agy plugin uninstall pi`.
 
 ### Option 3: Manual copy (global or single workspace)
 

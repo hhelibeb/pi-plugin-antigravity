@@ -17,7 +17,7 @@ Always place flags before `--` and free-form text (prompts, review focus, steeri
 | `setup` | Verify `pi` binary, auth, default model, git repo, and job store | `--json` |
 | `review [-- "<focus>"]` | Read-only code review of git changes | `--base <ref>`, `--focus <text>`, `--model <id>`, `--thinking <lvl>`, `--timeout <sec>`, `--stall-warn <sec>`, `--mode <rpc\|json>`, `--no-project-trust`, `--output <file>`, `--quiet`, `--json`, `--background` |
 | `adversarial-review [-- "<focus>"]` | Read-only design review challenging assumptions and trade-offs | same as `review` |
-| `task [flags] -- "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--lean`, `--tools <list>`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--thinking <lvl>`, `--timeout <sec>`, `--stall-warn <sec>`, `--mode <rpc\|json>`, `--no-project-trust`, `--output <file>`, `--quiet`, `--json`, `--background` |
+| `task [flags] -- "<prompt>"` | Delegate a task to Pi | `--write`, `--shell`, `--lean`, `--tools <list>`, `--stdin`, `--resume-last`, `--session-id <id>`, `--model <id>`, `--thinking <lvl>`, `--timeout <sec>`, `--stall-warn <sec>`, `--mode <rpc\|json>`, `--no-project-trust`, `--output <file>`, `--quiet`, `--json`, `--background` |
 | `steer [--job <id>] -- "<msg>"` | Inject a mid-run steering instruction into a running RPC job | `--job <id>`, `--stdin`, `--json` |
 | `follow-up [--job <id>] -- "<msg>"` | Queue a follow-up instruction after the current run settles | `--job <id>`, `--stdin`, `--json` |
 | `abort [id]` | Gracefully abort a running RPC job (or only its active bash tool) | `--job <id>`, `--bash`, `--keep-queue`, `--json` |
