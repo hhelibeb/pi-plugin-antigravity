@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-24
+
+### Added
+
+- **Read `task` prompts from stdin (`--stdin`)**: Added `--stdin` to `pi-runner.mjs task` and updated the `pi-rescue` PowerShell instructions to pipe UTF-8 input, preserving quotes, newlines, `$`, backticks, and non-ASCII text losslessly on Windows PowerShell 5.1 and 7+ (`8cd140d`).
+- **Auto-resolved model detection in `setup`**: When neither `PI_SUBAGENT_MODEL` nor Pi's `defaultModel` is explicitly set, `setup` now probes Pi offline to report the auto-resolved default model (`8cd140d`).
+
+### Changed
+
+- **Documented direct GitHub URL install for `agy` 1.6.2+**: Updated the English and Chinese READMEs with one-command `agy plugin install https://github.com/hhelibeb/pi-plugin-antigravity` installation and in-place upgrades (`8cd140d`).
+
+### Fixed
+
+- **Surface unrecovered provider/model errors**: Runs whose final assistant response ends in an error (and does not recover via auto-retry) now exit non-zero and are marked `failed` (`provider error`) instead of succeeding silently, with error details recorded in `result` and `log --summary` (`8cd140d`).
+- **Safer custom-directory installs and idempotent uninstalls**: The installer now honors `ANTIGRAVITY_CONFIG_DIR` via direct copy instead of delegating to `agy`'s default directory, and treats `agy plugin uninstall` reporting "not installed" as a clean no-op (`8cd140d`).
+
 ## [0.2.3] - 2026-12-12
 
 ### Changed
