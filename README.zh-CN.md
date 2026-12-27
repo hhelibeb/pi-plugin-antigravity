@@ -7,7 +7,7 @@
     <a href="https://github.com/hhelibeb/pi-plugin-antigravity/releases/latest"><img src="https://img.shields.io/github/v/release/hhelibeb/pi-plugin-antigravity?color=2f6fed" alt="最新版本" /></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 22.0.0" />
     <img src="https://img.shields.io/badge/dependencies-0-blue" alt="零依赖" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT 许可证" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="MITNC-1.1 许可证" /></a>
   </p>
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
 </div>
@@ -22,7 +22,7 @@
 - **子代理（Subagent）**：`pi-rescue`，可通过 `invoke_subagent` 转发复杂调试或实现任务。
 - **零依赖 Node.js 运行器**：`scripts/pi-runner.mjs`，默认通过 `pi --mode rpc`（支持回退 `--mode json`）驱动 Pi，提供实时阶段/成本/卡死预警、运行中 `steer` / `follow-up` / `abort` 纠偏、分级工具边界与会话历史记录。
 
-本项目是独立社区开源项目，设计参考了 [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) 与 [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity)，与 Google 或 Pi 官方维护者无隶属关系。
+本项目是独立社区项目，设计参考了 [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) 与 [`vacuityv/codex-plugin-antigravity`](https://github.com/vacuityv/codex-plugin-antigravity)，与 Google 或 Pi 官方维护者无隶属关系。
 
 ## 架构
 
